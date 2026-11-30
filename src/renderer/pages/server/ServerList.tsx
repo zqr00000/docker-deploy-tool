@@ -217,7 +217,7 @@ const ServerList: React.FC = () => {
 
           {/* Actions */}
           <div className="server-actions" onClick={(e) => e.stopPropagation()}>
-            {server.status === 'online' ? (
+            {server.status === 'online' || server.status === 'connecting' ? (
               <Tooltip title={t('server.disconnect')}>
                 <Button
                   size="small"
@@ -231,7 +231,6 @@ const ServerList: React.FC = () => {
                   size="small"
                   type="primary"
                   icon={<LinkOutlined />}
-                  loading={server.status === 'connecting'}
                   onClick={() => handleConnect(server)}
                 />
               </Tooltip>

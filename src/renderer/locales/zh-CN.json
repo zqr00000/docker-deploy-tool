@@ -21,7 +21,7 @@
     "created": "创建时间",
     "updated": "更新时间",
     "actions": "操作",
-    "confirmDelete": "确定删除该应用吗？",
+    "confirmDelete": "此操作仅移除本地应用记录和部署历史。确定继续吗？",
     "deleteSuccess": "应用删除成功",
     "startSuccess": "应用启动成功",
     "stopSuccess": "应用停止成功",
@@ -135,21 +135,22 @@
       "checking": "正在检查镜像...",
       "failed": "镜像检查失败，请检查服务器连接与 Compose 配置",
       "startDeploy": "开始部署",
-      "uploadRequired": "请先为选择「自行上传」的服务上传镜像包",
+      "uploadRequired": "部分服务缺少所需镜像，请上传对应镜像包",
       "exists": "已存在",
       "missing": "不存在",
       "unchecked": "无法检查",
       "modePull": "在线拉取",
-      "modeUpload": "自行上传",
+      "modeUpload": "使用服务器镜像",
       "upload": "上传镜像包",
       "uploadSuccess": "镜像上传并加载成功",
       "uploadFailed": "镜像上传失败",
+      "importedImageMissing": "镜像包已导入，但目标服务器仍缺少此服务所需的镜像",
       "uploaded": "已上传",
       "batchUpload": "批量上传镜像包",
       "batchUploadImported": "成功导入 {{count}} 个镜像包",
       "batchUploadFailed": "{{count}} 个镜像包导入失败",
       "allPull": "全部在线拉取",
-      "allUpload": "全部自行上传",
+      "allUpload": "全部使用服务器镜像",
       "table": {
         "service": "服务",
         "image": "镜像",
@@ -280,7 +281,8 @@
     "statuses": {
       "success": "成功",
       "failure": "失败",
-      "pending": "进行中"
+      "pending": "进行中",
+      "pre-rollback": "回滚前快照"
     }
   },
   "server": {

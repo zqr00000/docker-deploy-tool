@@ -41,7 +41,7 @@ import {
   DeleteOutlined,
   FileTextOutlined
 } from '@ant-design/icons'
-import type { Server } from '../../types/server'
+import { useServers } from '../../context/ServerContext'
 // Monaco 本地化配置（side-effect：配置 loader 与 worker，必须在编辑器挂载前执行）
 import '../../components/monaco-setup'
 import Editor from '@monaco-editor/react'
@@ -60,8 +60,8 @@ const validateYamlModel = (editor: monaco.editor.IStandaloneCodeEditor) => {
     monaco.editor.setModelMarkers(model, YAML_CHECK_OWNER, [])
   } catch (e) {
     const err = e as { mark?: { line: number; column: number }; reason?: string; message?: string }
-    const line = err?.mark?.line ?? 1
-    const col = err?.mark?.column ?? 1
+    const line = (err?.mark?.line ?? 0) + 1
+    const col = (err?.mark?.column ?? 0) + 1
     monaco.editor.setModelMarkers(model, YAML_CHECK_OWNER, [{
       severity: monaco.MarkerSeverity.Error,
       message: (err?.reason || err?.message || 'YAML 语法错误') + (err?.mark ? ` (第 ${line} 行 第 ${col} 列)` : ''),
@@ -117,6 +117,9 @@ interface DirEntry {
 type TaskStatus = 'queued' | 'transferring' | 'success' | 'error'
 interface TransferTask {
   id: string
+  serverId: string
+  serverLabel: string
+  destinationDir: string
   type: 'upload' | 'download'
   name: string
   local: string
@@ -127,7 +130,20 @@ interface TransferTask {
   message?: string
 }
 
-const genId = () => `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+type FileLocation = { side: 'local'; dir: string } | { side: 'remote'; dir: string; serverId: string }
+type FileOperation = 'mkdir' | 'touch' | 'rename' | 'delete'
+type DirectoryListing = { path: string; entries: DirEntry[] }
+type OperationDraft = {
+  location: FileLocation
+  kind: Exclude<FileOperation, 'delete'>
+  originalName?: string
+}
+
+const windowsLocal = window.electronAPI.platform === 'win32'
+const validLocalName = (name: string) => !windowsLocal || (
+  !/[<>:"/\\|?*\u0000-\u001f]|[. ]$/.test(name) &&
+  !/^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(name)
+)
 
 const statusMeta: Record<TaskStatus, { color: string; label: string }> = {
   queued: { color: '#8e8e93', label: '排队中' },
@@ -155,11 +171,11 @@ const fmtTime = (ms: number): string => {
 
 // 拼接路径（统一用 / ，Windows 下 node fs 也兼容）
 const joinPath = (base: string, name: string) => (base.endsWith('/') ? base + name : `${base}/${name}`)
-const parentPath = (p: string) => {
-  const t = p.replace(/\/+$/, '')
-  const idx = t.lastIndexOf('/')
-  if (idx <= 0) return t || '/'
-  return t.slice(0, idx) || '/'
+const parentPath = (path: string, windows = false) => {
+  const root = windows ? (path.match(/^(?:[A-Za-z]:|\/\/[^/]+\/[^/]+)\//)?.[0] ?? '/') : '/'
+  const withoutTrailingSlash = path.replace(/\/+$/, '')
+  const parent = withoutTrailingSlash.slice(0, withoutTrailingSlash.lastIndexOf('/') + 1)
+  return parent.length > root.length ? parent.slice(0, -1) : root
 }
 
 const dirName = (p: string) => {
@@ -203,123 +219,192 @@ const PaneTable = React.memo(function PaneTable({ entries, loading, columns, sel
  * 左侧本地、右侧远程；双击/中间箭头传输；底部多任务队列（可配置并发、进度、失败重试）
  */
 const FileTransfer: React.FC = () => {
-  const [servers, setServers] = useState<Server[]>([])
+  const { servers, connectServer } = useServers()
   const [selectedServer, setSelectedServer] = useState<string | undefined>(undefined)
+  const selectedServerRef = useRef<string>()
+  const mounted = useRef(false)
 
   // 页面固定高度：高度链已通过 CSS flex 传递（.app-content min-height:0 → KeepAlive div height:100%），
   // 根节点直接 height:'100%' 即可，无需 JS 测量（测量会读到被内容撑大后的错误高度）
 
   // 本地窗格
-  const [localPath, setLocalPath] = useState('')
-  const [localEntries, setLocalEntries] = useState<DirEntry[]>([])
+  const [localDirectory, setLocalDirectory] = useState<DirectoryListing | null>(null)
+  const [localInput, setLocalInput] = useState('')
   const [localSel, setLocalSel] = useState<string[]>([])
   const [localLoading, setLocalLoading] = useState(false)
+  const localRequest = useRef(0)
+  const localNavigating = useRef(false)
   // 本地可用盘符（Windows 多盘切换；非 Windows 为空数组不显示选择器）
   const [drives, setDrives] = useState<string[]>([])
+  const localPath = localDirectory?.path ?? ''
 
   // 远程窗格
-  const [remotePath, setRemotePath] = useState('/')
-  const [remoteEntries, setRemoteEntries] = useState<DirEntry[]>([])
+  const [remoteDirectory, setRemoteDirectory] = useState<(DirectoryListing & { serverId: string }) | null>(null)
+  const [remoteInput, setRemoteInput] = useState('/')
   const [remoteSel, setRemoteSel] = useState<string[]>([])
   const [remoteLoading, setRemoteLoading] = useState(false)
+  const remoteRequest = useRef(0)
+  const remoteNavigating = useRef(false)
+  const remotePath = remoteDirectory?.path ?? '/'
+  const remoteServer = servers.find(server => server.id === selectedServer)
 
   // 任务队列
   const [tasks, setTasks] = useState<TransferTask[]>([])
-  const tasksRef = useRef<TransferTask[]>([])
-  tasksRef.current = tasks
-  const activeCountRef = useRef(0)
+  const activeTasks = useRef(new Set<string>())
 
   // 并发上限（可配置）
   const [maxConcurrent, setMaxConcurrent] = useState(() => {
     const saved = Number(localStorage.getItem(CONCURRENCY_KEY))
-    return saved >= 1 && saved <= 10 ? saved : 5
+    return Number.isInteger(saved) && saved >= 1 && saved <= 10 ? saved : 5
   })
-  const maxConcurrentRef = useRef(maxConcurrent)
-  maxConcurrentRef.current = maxConcurrent
-
-  // 加载服务器列表
-  useEffect(() => {
-    const load = async () => {
-      try {
-        const data = await window.electronAPI.server.getAll()
-        setServers(Array.isArray(data) ? data : [])
-      } catch (error) {
-        message.error(`加载服务器失败: ${(error as Error).message}`)
-      }
+  const loadLocal = useCallback(async (dir: string, refresh = false) => {
+    const input = dir.trim()
+    if (!input) { message.warning('请输入本地路径'); return }
+    const normalized = windowsLocal ? input.replace(/\\/g, '/') : input
+    const target = /^[A-Za-z]:$/.test(normalized) ? normalized + '/' : normalized
+    if (windowsLocal ? !/^(?:[A-Za-z]:\/|\/\/[^/]+\/[^/]+)/.test(target) : !target.startsWith('/')) {
+      message.warning('请输入本地绝对路径')
+      return
     }
-    load()
-  }, [])
-
-  // 本地窗格：初始主目录 + 盘符列表
-  useEffect(() => {
-    const init = async () => {
-      const [homeR, driveR] = await Promise.all([
-        window.electronAPI.fileTransfer.homeLocal(),
-        window.electronAPI.fileTransfer.listDrives()
-      ])
-      if (driveR.success && driveR.drives && driveR.drives.length > 0) setDrives(driveR.drives)
-      if (homeR.success && homeR.path) {
-        setLocalPath(homeR.path)
-        loadLocal(homeR.path)
-      }
+    const request = ++localRequest.current
+    if (!refresh) {
+      localNavigating.current = true
+      setLocalLoading(true)
     }
-    init()
-  }, [])
-
-  const loadLocal = async (dir: string) => {
-    const target = (dir || '').trim()
-    if (!target) return // 空路径防御：避免向主进程发 scandir('')
-    setLocalLoading(true)
     try {
       const r = await window.electronAPI.fileTransfer.listLocal(target)
+      if (request !== localRequest.current) return
       if (r.success && r.entries) {
-        setLocalEntries(r.entries)
-        setLocalSel([])
+        setLocalDirectory({ path: target, entries: r.entries })
+        if (!refresh) {
+          setLocalInput(target)
+          setLocalSel([])
+        }
       } else {
         message.error(r.message || '读取目录失败')
       }
     } catch (error) {
-      message.error(`读取目录失败: ${(error as Error).message}`)
+      if (request === localRequest.current) message.error(`读取目录失败: ${(error as Error).message}`)
     } finally {
-      setLocalLoading(false)
+      if (!refresh && request === localRequest.current) {
+        localNavigating.current = false
+        setLocalLoading(false)
+      }
     }
-  }
+  }, [])
+
+  const goLocalHome = useCallback(async () => {
+    const request = localRequest.current
+    try {
+      const r = await window.electronAPI.fileTransfer.homeLocal()
+      if (request !== localRequest.current) return
+      if (r.success && r.path) await loadLocal(r.path)
+      else message.error(r.message || '无法读取本地主目录')
+    } catch (error) {
+      if (request === localRequest.current) message.error(`无法读取本地主目录: ${(error as Error).message}`)
+    }
+  }, [loadLocal])
+
+  useEffect(() => {
+    mounted.current = true
+    void goLocalHome()
+    let active = true
+    window.electronAPI.fileTransfer.listDrives().then(result => {
+      if (active && result.success && result.drives) setDrives(result.drives)
+    }).catch(error => {
+      if (active) message.error(`无法读取本地盘符: ${(error as Error).message}`)
+    })
+    return () => {
+      mounted.current = false
+      active = false
+      localRequest.current += 1
+      localNavigating.current = false
+      remoteRequest.current += 1
+      remoteNavigating.current = false
+    }
+  }, [goLocalHome])
 
   // 远程窗格：切换服务器后默认根目录
-  const loadRemote = useCallback(async (serverId: string, dir: string) => {
-    setRemoteLoading(true)
+  const loadRemote = useCallback(async (serverId: string, dir: string, refresh = false) => {
+    if (serverId !== selectedServerRef.current) return
+    const target = dir.trim()
+    if (!target.startsWith('/')) { message.warning('请输入以 / 开头的远程路径'); return }
+    const request = ++remoteRequest.current
+    if (!refresh) {
+      remoteNavigating.current = true
+      setRemoteLoading(true)
+    }
     try {
-      const r = await window.electronAPI.fileTransfer.listRemote(serverId, dir)
+      const r = await window.electronAPI.fileTransfer.listRemote(serverId, target)
+      if (request !== remoteRequest.current) return
       if (r.success && r.entries) {
         const sorted = [...r.entries].sort((a, b) =>
-          (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1))
-        setRemoteEntries(sorted)
-        setRemoteSel([])
+          Number(b.type === 'dir') - Number(a.type === 'dir') || a.name.localeCompare(b.name))
+        setRemoteDirectory({ path: target, entries: sorted, serverId })
+        if (!refresh) {
+          setRemoteInput(target)
+          setRemoteSel([])
+        }
       } else {
         message.error(r.message || '读取远端目录失败')
       }
     } catch (error) {
-      message.error(`读取远端目录失败: ${(error as Error).message}`)
+      if (request === remoteRequest.current) message.error(`读取远端目录失败: ${(error as Error).message}`)
     } finally {
-      setRemoteLoading(false)
+      if (!refresh && request === remoteRequest.current) {
+        remoteNavigating.current = false
+        setRemoteLoading(false)
+      }
     }
   }, [])
 
-  useEffect(() => {
-    if (selectedServer) {
-      setRemotePath('/')
-      loadRemote(selectedServer, '/')
+  const changeServer = useCallback((serverId: string | undefined) => {
+    selectedServerRef.current = serverId
+    remoteRequest.current += 1
+    setSelectedServer(serverId)
+    setRemoteDirectory(null)
+    setRemoteSel([])
+    setRemoteInput('/')
+    const server = servers.find(item => item.id === serverId)
+    if (server && (server.status === 'online' || server.status === 'connecting')) {
+      void loadRemote(server.id, '/')
     } else {
-      setRemoteEntries([])
-      setRemoteSel([])
+      remoteNavigating.current = false
+      setRemoteLoading(false)
     }
-  }, [selectedServer, loadRemote])
+  }, [loadRemote, servers])
+
+  useEffect(() => {
+    if (selectedServer && !remoteServer) changeServer(undefined)
+  }, [selectedServer, remoteServer, changeServer])
+
+  const connectRemoteServer = async () => {
+    if (!remoteServer) return
+    const result = await connectServer(remoteServer)
+    if (!mounted.current || remoteServer.id !== selectedServerRef.current) return
+    if (result.success) void loadRemote(remoteServer.id, remotePath)
+    else message.error(result.message || 'SSH 连接失败')
+  }
+
+  const currentPanes = useRef({ localDirectory, remoteDirectory })
+  currentPanes.current = { localDirectory, remoteDirectory }
+  const refreshPane = useCallback((location: FileLocation) => {
+    if (!mounted.current) return
+    const panes = currentPanes.current
+    if (location.side === 'local') {
+      if (!localNavigating.current && panes.localDirectory?.path === location.dir) void loadLocal(location.dir, true)
+    } else if (!remoteNavigating.current && panes.remoteDirectory?.path === location.dir && panes.remoteDirectory.serverId === location.serverId) {
+      void loadRemote(location.serverId, location.dir, true)
+    }
+  }, [loadLocal, loadRemote])
 
   // 任务进度
   useEffect(() => {
     const remove = window.electronAPI.fileTransfer.onProgress(({ taskId, transferred, total }) => {
       setTasks(prev => prev.map(x =>
-        x.id === taskId ? { ...x, progress: total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : x.progress } : x
+        x.id === taskId && x.status === 'transferring' && total > 0
+          ? { ...x, progress: Math.min(100, Math.round((transferred / total) * 100)) }
+          : x
       ))
     })
     return remove
@@ -328,37 +413,29 @@ const FileTransfer: React.FC = () => {
   // 文件夹传输按文件粒度回调：展示当前传输中的文件名
   useEffect(() => {
     const remove = window.electronAPI.fileTransfer.onFileProgress(({ taskId, local, status, message }) => {
-      setTasks(prev => prev.map(x =>
-        x.id === taskId
-          ? {
-              ...x,
-              progress: status === 'done' ? 100 : x.progress,
-              message: status === 'start' ? `正在传输：${local.split('/').pop() || local}` : (status === 'error' ? message : x.message)
-            }
-          : x
-      ))
+      if (status === 'done') return
+      const detail = status === 'start' ? `正在传输：${local.split(/[\\/]/).pop() || local}` : message
+      setTasks(prev => prev.map(x => x.id === taskId && x.status === 'transferring' ? { ...x, message: detail } : x))
     })
     return remove
   }, [])
 
-  const runTask = useCallback(async (taskId: string) => {
-    const task = tasksRef.current.find(x => x.id === taskId)
-    if (!task) return
-    setTasks(prev => prev.map(x => x.id === taskId ? { ...x, status: 'transferring' as TaskStatus, progress: 0, message: undefined } : x))
+  const runTask = useCallback(async (task: TransferTask) => {
+    const { id, serverId, local, remote } = task
     try {
       const ft = window.electronAPI.fileTransfer
       let r: { success: boolean; message?: string; fileCount?: number }
       if (task.type === 'upload') {
         r = task.isDir
-          ? await ft.uploadPath(selectedServer!, task.local, task.remote, taskId)
-          : await ft.upload(selectedServer!, task.local, task.remote, taskId)
+          ? await ft.uploadPath(serverId, local, remote, id)
+          : await ft.upload(serverId, local, remote, id)
       } else {
         r = task.isDir
-          ? await ft.downloadPath(selectedServer!, task.remote, task.local, taskId)
-          : await ft.download(selectedServer!, task.remote, task.local, taskId)
+          ? await ft.downloadPath(serverId, remote, local, id)
+          : await ft.download(serverId, remote, local, id)
       }
       setTasks(prev => prev.map(x =>
-        x.id === taskId
+        x.id === id
           ? {
               ...x,
               status: r.success ? 'success' as TaskStatus : 'error' as TaskStatus,
@@ -369,115 +446,82 @@ const FileTransfer: React.FC = () => {
             }
           : x
       ))
-    } catch (error) {
-      setTasks(prev => prev.map(x => x.id === taskId ? { ...x, status: 'error' as TaskStatus, message: (error as Error).message } : x))
-    }
-  }, [selectedServer])
-
-  const pump = useCallback(() => {
-    const limit = maxConcurrentRef.current
-    const queued = tasksRef.current.filter(x => x.status === 'queued')
-    while (activeCountRef.current < limit && queued.length > 0) {
-      const task = queued.shift()!
-      activeCountRef.current += 1
-      runTask(task.id).finally(() => {
-        activeCountRef.current -= 1
-        pump()
-      })
-    }
-  }, [runTask])
-
-  const enqueue = (newTasks: TransferTask[]) => {
-    if (!newTasks.length) return
-    setTasks(prev => [...prev, ...newTasks])
-    setTimeout(pump, 0)
-  }
-
-  // 传输：本地选中 → 上传到远程当前目录
-  const uploadSelected = () => {
-    if (!selectedServer) { message.warning('请先选择服务器'); return }
-    if (localSel.length === 0) { message.warning('请先在左侧选中要上传的文件'); return }
-    const base = remotePath.endsWith('/') ? remotePath : remotePath + '/'
-    const newTasks: TransferTask[] = localSel.map(name => {
-      const entry = localEntries.find(e => e.name === name)
-      return {
-        id: genId(), type: 'upload' as const, name,
-        isDir: entry?.type === 'dir',
-        local: joinPath(localPath, name),
-        remote: base + name,
-        status: 'queued' as const, progress: 0
+      if (r.success) {
+        refreshPane(task.type === 'upload'
+          ? { side: 'remote', dir: task.destinationDir, serverId }
+          : { side: 'local', dir: task.destinationDir })
       }
-    })
-    enqueue(newTasks)
+    } catch (error) {
+      setTasks(prev => prev.map(x => x.id === id ? { ...x, status: 'error', message: (error as Error).message } : x))
+    } finally {
+      activeTasks.current.delete(id)
+    }
+  }, [refreshPane])
+
+  useEffect(() => {
+    for (const task of tasks) {
+      if (activeTasks.current.size >= maxConcurrent) break
+      if (task.status !== 'queued' || activeTasks.current.has(task.id)) continue
+      activeTasks.current.add(task.id)
+      setTasks(prev => prev.map(x => x.id === task.id ? { ...x, status: 'transferring' } : x))
+      void runTask(task)
+    }
+  }, [tasks, maxConcurrent, runTask])
+
+  const canTransfer = Boolean(localDirectory && !localLoading && remoteDirectory && !remoteLoading && remoteServer)
+  const enqueue = useCallback((type: TransferTask['type'], entries: DirEntry[]) => {
+    if (!canTransfer || !remoteServer) {
+      message.warning('请先打开本地和远程目录')
+      return
+    }
+    if (type === 'download') {
+      const invalidEntry = entries.find(entry => !validLocalName(entry.name))
+      if (invalidEntry) {
+        message.warning(`本地文件系统不支持名称：${invalidEntry.name}`)
+        return
+      }
+    }
+    const newTasks: TransferTask[] = entries.map(entry => ({
+      id: crypto.randomUUID(),
+      type,
+      name: entry.name,
+      serverId: remoteServer.id,
+      serverLabel: `${remoteServer.name} (${remoteServer.host})`,
+      destinationDir: type === 'upload' ? remotePath : localPath,
+      isDir: entry.type === 'dir',
+      local: joinPath(localPath, entry.name),
+      remote: joinPath(remotePath, entry.name),
+      status: 'queued',
+      progress: 0
+    }))
+    setTasks(prev => [...prev, ...newTasks])
+  }, [canTransfer, localPath, remotePath, remoteServer])
+
+  const uploadSelected = () => {
+    enqueue('upload', localDirectory?.entries.filter(entry => localSel.includes(entry.name)) ?? [])
     setLocalSel([])
   }
 
-  // 传输：远程选中 → 下载到本地当前目录
   const downloadSelected = () => {
-    if (!selectedServer) { message.warning('请先选择服务器'); return }
-    if (remoteSel.length === 0) { message.warning('请先在右侧选中要下载的文件'); return }
-    const base = localPath.endsWith('/') ? localPath : localPath + '/'
-    const newTasks: TransferTask[] = remoteSel.map(name => {
-      const entry = remoteEntries.find(e => e.name === name)
-      return {
-        id: genId(), type: 'download' as const, name,
-        isDir: entry?.type === 'dir',
-        local: base + name,
-        remote: joinPath(remotePath, name),
-        status: 'queued' as const, progress: 0
-      }
-    })
-    enqueue(newTasks)
+    enqueue('download', remoteDirectory?.entries.filter(entry => remoteSel.includes(entry.name)) ?? [])
     setRemoteSel([])
   }
 
-  // 双击本地行：目录→进入；文件→上传
-  const onLocalDouble = (entry: DirEntry) => {
-    if (entry.type === 'dir') {
-      const next = joinPath(localPath, entry.name)
-      setLocalPath(next)
-      loadLocal(next)
-    } else {
-      enqueue([{
-        id: genId(), type: 'upload', name: entry.name,
-        local: joinPath(localPath, entry.name),
-        remote: joinPath(remotePath, entry.name),
-        status: 'queued', progress: 0
-      }])
-    }
-  }
+  const handleLocalDouble = useCallback((entry: DirEntry) => {
+    if (entry.type === 'dir') void loadLocal(joinPath(localPath, entry.name))
+    else enqueue('upload', [entry])
+  }, [localPath, loadLocal, enqueue])
 
-  // 双击远程行：目录→进入；文件→下载
-  const onRemoteDouble = (entry: DirEntry) => {
-    if (entry.type === 'dir') {
-      const next = joinPath(remotePath, entry.name)
-      setRemotePath(next)
-      if (selectedServer) loadRemote(selectedServer, next)
-    } else {
-      enqueue([{
-        id: genId(), type: 'download', name: entry.name,
-        local: joinPath(localPath, entry.name),
-        remote: joinPath(remotePath, entry.name),
-        status: 'queued', progress: 0
-      }])
-    }
-  }
-
-  const goLocalUp = () => {
-    const next = parentPath(localPath)
-    setLocalPath(next)
-    loadLocal(next)
-  }
-
-  const goRemoteUp = () => {
-    const next = parentPath(remotePath)
-    setRemotePath(next)
-    if (selectedServer) loadRemote(selectedServer, next)
-  }
+  const handleRemoteDouble = useCallback((entry: DirEntry) => {
+    if (entry.type === 'dir' && selectedServer) void loadRemote(selectedServer, joinPath(remotePath, entry.name))
+    else enqueue('download', [entry])
+  }, [remotePath, selectedServer, loadRemote, enqueue])
 
   const retryTask = (taskId: string) => {
-    setTasks(prev => prev.map(x => x.id === taskId ? { ...x, status: 'queued' as TaskStatus, progress: 0, message: undefined } : x))
-    setTimeout(pump, 0)
+    const retryId = crypto.randomUUID()
+    setTasks(prev => prev.map(x => x.id === taskId && x.status === 'error'
+      ? { ...x, id: retryId, status: 'queued', progress: 0, message: undefined }
+      : x))
   }
   const removeTask = (taskId: string) => setTasks(prev => prev.filter(x => x.id !== taskId))
   const clearFinished = () => setTasks(prev => prev.filter(x => x.status === 'queued' || x.status === 'transferring'))
@@ -490,61 +534,81 @@ const FileTransfer: React.FC = () => {
   })()
   const switchDrive = (drive: string) => {
     const root = drive === '/' ? '/' : `${drive}/`
-    setLocalPath(root)
-    loadLocal(root)
+    void loadLocal(root)
   }
 
-  // 远端文件操作：新建目录 / 新建文件 / 重命名 / 删除（文件或空目录）
-  const [opModal, setOpModal] = useState<{ side: 'local' | 'remote'; kind: 'mkdir' | 'touch' | 'rename'; target?: string } | null>(null)
+  const localLocation = useMemo<FileLocation | null>(() =>
+    localPath && !localLoading ? { side: 'local', dir: localPath } : null
+  , [localPath, localLoading])
+  const remoteLocation = useMemo<FileLocation | null>(() =>
+    remoteDirectory?.serverId === selectedServer && selectedServer && !remoteLoading
+      ? { side: 'remote', dir: remotePath, serverId: selectedServer }
+      : null
+  , [remoteDirectory?.serverId, remotePath, selectedServer, remoteLoading])
+
+  const [opModal, setOpModal] = useState<OperationDraft | null>(null)
   const [opName, setOpName] = useState('')
+  const [opPending, setOpPending] = useState(false)
+  const opPendingRef = useRef(false)
 
   // 执行本地/远端文件操作并刷新对应窗格
-  const runOp = async (op: 'mkdir' | 'touch' | 'rename' | 'delete', target: string, to?: string, side: 'local' | 'remote' = 'local') => {
-    const r = side === 'local'
-      ? await window.electronAPI.fileTransfer.localOp(op, target, to)
-      : await window.electronAPI.fileTransfer.remoteOp(selectedServer!, op, target, to)
-    if (r.success) {
-      message.success(r.message || '操作成功')
-      if (side === 'local') loadLocal(localPath)
-      else if (selectedServer) loadRemote(selectedServer, remotePath)
-    } else {
-      message.error(r.message || '操作失败')
-    }
-  }
-
-  const openMkdir = (side: 'local' | 'remote') => { setOpName('新建文件夹'); setOpModal({ side, kind: 'mkdir' }) }
-  const openTouch = (side: 'local' | 'remote') => { setOpName('新建文件.txt'); setOpModal({ side, kind: 'touch' }) }
-  const openRename = (side: 'local' | 'remote', name: string, target: string) => { setOpName(name); setOpModal({ side, kind: 'rename', target }) }
-  const submitOp = async () => {
-    if (!opModal) return
-    const name = opName.trim()
-    if (!name) { message.warning('名称不能为空'); return }
-    const base = opModal.side === 'local' ? localPath : remotePath
-    const target = opModal.kind === 'rename' && opModal.target ? opModal.target : joinPath(base, name)
-    const to = opModal.kind === 'rename' ? joinPath(base, name) : undefined
+  const runOp = useCallback(async (location: FileLocation, op: FileOperation, name: string, newName?: string) => {
+    const target = joinPath(location.dir, name)
+    const to = newName === undefined ? undefined : joinPath(location.dir, newName)
     try {
-      await runOp(opModal.kind, target, to, opModal.side)
-      setOpModal(null)
+      const r = location.side === 'local'
+        ? await window.electronAPI.fileTransfer.localOp(op, target, to)
+        : await window.electronAPI.fileTransfer.remoteOp(location.serverId, op, target, to)
+      if (r.success) {
+        message.success(r.message || '操作成功')
+        refreshPane(location)
+        return true
+      }
+      message.error(r.message || '操作失败')
     } catch (error) {
       message.error(`操作失败: ${(error as Error).message}`)
     }
-  }
-  const confirmDelete = async (side: 'local' | 'remote', entry: DirEntry) => {
-    const target = side === 'local' ? joinPath(localPath, entry.name) : joinPath(remotePath, entry.name)
+    return false
+  }, [refreshPane])
+
+  const openOp = useCallback((location: FileLocation | null, kind: OperationDraft['kind'], originalName?: string) => {
+    if (!location) return
+    setOpName(originalName ?? (kind === 'touch' ? '新建文件.txt' : '新建文件夹'))
+    setOpModal({ location, kind, originalName })
+  }, [])
+  const submitOp = async () => {
+    if (!opModal || opPendingRef.current) return
+    const name = opName.trim()
+    if (!name) { message.warning('名称不能为空'); return }
+    if (name === '.' || name === '..' || name.includes('/') || (opModal.location.side === 'local' && !validLocalName(name))) {
+      message.warning('请输入有效的文件名或目录名')
+      return
+    }
+    if (opModal.originalName === name) {
+      setOpModal(null)
+      return
+    }
+    opPendingRef.current = true
+    setOpPending(true)
     try {
-      await runOp('delete', target, undefined, side)
-    } catch (error) {
-      message.error(`删除失败: ${(error as Error).message}`)
+      const success = opModal.originalName === undefined
+        ? await runOp(opModal.location, opModal.kind, name)
+        : await runOp(opModal.location, 'rename', opModal.originalName, name)
+      if (success) setOpModal(null)
+    } finally {
+      opPendingRef.current = false
+      setOpPending(false)
     }
   }
 
   // 右键菜单状态（行 onContextMenu 打开）
-  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; side: 'local' | 'remote'; entry: DirEntry } | null>(null)
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; location: FileLocation; entry: DirEntry } | null>(null)
   // 文本编辑器（打开文件 → 编辑 → 保存）
-  const [editor, setEditor] = useState<{ side: 'local' | 'remote'; path: string; name: string } | null>(null)
-  const [editorContent, setEditorContent] = useState('')
-  const [editorLoading, setEditorLoading] = useState(false)
+  const [editor, setEditor] = useState<{ location: FileLocation; path: string; name: string } | null>(null)
+  const [editorContent, setEditorContent] = useState<string | null>(null)
   const [editorSaving, setEditorSaving] = useState(false)
+  const editorRequest = useRef(0)
+  const editorSavingRef = useRef(false)
 
   // 点击空白处关闭右键菜单
   useEffect(() => {
@@ -554,30 +618,43 @@ const FileTransfer: React.FC = () => {
   }, [])
 
   // 打开文件到编辑器
-  const openEditor = async (side: 'local' | 'remote', path: string, name: string) => {
-    setEditor({ side, path, name })
-    setEditorContent('')
-    setEditorLoading(true)
+  const closeEditor = () => {
+    if (editorSavingRef.current) return
+    editorRequest.current += 1
+    setEditor(null)
+  }
+
+  const openEditor = async (location: FileLocation, name: string) => {
+    const path = joinPath(location.dir, name)
+    const request = ++editorRequest.current
+    setEditor({ location, path, name })
+    setEditorContent(null)
     try {
-      const r = side === 'local'
+      const r = location.side === 'local'
         ? await window.electronAPI.fileTransfer.readLocal(path)
-        : await window.electronAPI.fileTransfer.readRemote(selectedServer!, path)
-      if (r.success) setEditorContent(r.content || '')
-      else message.error(r.message || '读取失败')
+        : await window.electronAPI.fileTransfer.readRemote(location.serverId, path)
+      if (request !== editorRequest.current) return
+      if (r.success && typeof r.content === 'string') {
+        setEditorContent(r.content)
+      } else {
+        message.error(r.message || '读取失败')
+        setEditor(null)
+      }
     } catch (error) {
-      message.error(`读取失败: ${(error as Error).message}`)
-    } finally {
-      setEditorLoading(false)
+      if (request === editorRequest.current) {
+        message.error(`读取失败: ${(error as Error).message}`)
+        setEditor(null)
+      }
     }
   }
 
   // 保存编辑器内容
   const saveEditor = async () => {
-    if (!editor) return
+    if (!editor || editorContent === null || editorSavingRef.current) return
     // JSON / YAML 文件保存前本地语法检查（Monaco 标记 + parse 兜底；大文件跳过避免卡顿）
     const lang = langForFile(editor.name)
     const isLargeFile = editorContent.length > LARGE_FILE_LIMIT
-    if (lang === 'json' && !isLargeFile) {
+    if (lang === 'json' && !editor.name.toLowerCase().endsWith('.jsonc') && !isLargeFile) {
       try {
         JSON.parse(editorContent)
       } catch (e) {
@@ -590,26 +667,28 @@ const FileTransfer: React.FC = () => {
         yaml.load(editorContent)
       } catch (e) {
         const err = e as { mark?: { line: number; column: number }; reason?: string; message?: string }
-        message.error(`YAML 语法错误：${err?.reason || err?.message || '未知错误'}${err?.mark ? `（第 ${err.mark.line} 行 第 ${err.mark.column} 列）` : ''}`)
+        message.error(`YAML 语法错误：${err?.reason || err?.message || '未知错误'}${err?.mark ? `（第 ${err.mark.line + 1} 行 第 ${err.mark.column + 1} 列）` : ''}`)
         return
       }
     }
+    const { location } = editor
+    editorSavingRef.current = true
     setEditorSaving(true)
     try {
-      const r = editor.side === 'local'
+      const r = location.side === 'local'
         ? await window.electronAPI.fileTransfer.writeLocal(editor.path, editorContent)
-        : await window.electronAPI.fileTransfer.writeRemote(selectedServer!, editor.path, editorContent)
+        : await window.electronAPI.fileTransfer.writeRemote(location.serverId, editor.path, editorContent)
       if (r.success) {
         message.success(r.message || '已保存')
         setEditor(null)
-        if (editor.side === 'local') loadLocal(localPath)
-        else if (selectedServer) loadRemote(selectedServer, remotePath)
+        refreshPane(location)
       } else {
         message.error(r.message || '保存失败')
       }
     } catch (error) {
       message.error(`保存失败: ${(error as Error).message}`)
     } finally {
+      editorSavingRef.current = false
       setEditorSaving(false)
     }
   }
@@ -617,57 +696,55 @@ const FileTransfer: React.FC = () => {
   // 右键菜单动作
   const onCtxAction = ({ key }: { key: string }) => {
     if (!ctxMenu) return
-    const { side, entry } = ctxMenu
-    const basePath = side === 'local' ? localPath : remotePath
-    const full = joinPath(basePath, entry.name)
-    const close = () => setCtxMenu(null)
+    const { location, entry } = ctxMenu
+    setCtxMenu(null)
+    if (location !== (location.side === 'local' ? localLocation : remoteLocation)) return
     switch (key) {
       case 'open':
-        setCtxMenu(null)
-        openEditor(side, full, entry.name)
+        void openEditor(location, entry.name)
         break
       case 'enter':
-        if (side === 'local') { setLocalPath(full); loadLocal(full) } else { setRemotePath(full); if (selectedServer) loadRemote(selectedServer, full) }
-        close()
+        if (location.side === 'local') void loadLocal(joinPath(location.dir, entry.name))
+        else void loadRemote(location.serverId, joinPath(location.dir, entry.name))
         break
       case 'upload':
-        if (side === 'local') enqueue([{ id: genId(), type: 'upload', name: entry.name, isDir: entry.type === 'dir', local: full, remote: joinPath(remotePath, entry.name), status: 'queued', progress: 0 }])
-        close()
-        break
       case 'download':
-        if (side === 'remote') enqueue([{ id: genId(), type: 'download', name: entry.name, isDir: entry.type === 'dir', local: joinPath(localPath, entry.name), remote: full, status: 'queued', progress: 0 }])
-        close()
+        enqueue(key, [entry])
         break
       case 'rename':
-        close()
-        openRename(side, entry.name, full)
+        openOp(location, 'rename', entry.name)
         break
       case 'delete':
-        close()
-        confirmDelete(side, entry)
+        Modal.confirm({
+          title: `删除 ${entry.name}？`,
+          content: entry.type === 'dir' ? '仅可删除空目录' : joinPath(location.dir, entry.name),
+          okText: '删除',
+          cancelText: '取消',
+          okButtonProps: { danger: true },
+          onOk: async () => { await runOp(location, 'delete', entry.name) }
+        })
         break
-      default:
-        close()
     }
   }
 
   const ctxItems = ctxMenu ? (() => {
-    const { side, entry } = ctxMenu
+    const { location: { side }, entry } = ctxMenu
     const isDir = entry.type === 'dir'
-    const items: any[] = []
+    const items: Array<{ key: string; label: string; danger?: boolean }> = []
     if (!isDir) {
       items.push({ key: 'open', label: side === 'local' ? '编辑打开' : '编辑打开（远程）' })
-      items.push({ key: side === 'local' ? 'upload' : 'download', label: side === 'local' ? '上传到远程当前目录' : '下载到本地当前目录' })
     } else {
       items.push({ key: 'enter', label: '进入文件夹' })
-      items.push({ key: side === 'local' ? 'upload' : 'download', label: side === 'local' ? '上传文件夹到远程' : '下载文件夹到本地' })
+    }
+    if (canTransfer) {
+      items.push({ key: side === 'local' ? 'upload' : 'download', label: side === 'local' ? '上传到远程当前目录' : '下载到本地当前目录' })
     }
     items.push({ key: 'rename', label: '重命名' })
     items.push({ key: 'delete', label: '删除', danger: true })
     return items
   })() : []
 
-  const makeColumns = (side: 'local' | 'remote'): ColumnsType<DirEntry> => [
+  const makeColumns = useCallback((location: FileLocation | null): ColumnsType<DirEntry> => [
     {
       title: '名称',
       dataIndex: 'name',
@@ -702,38 +779,35 @@ const FileTransfer: React.FC = () => {
       key: 'ops',
       width: 64,
       align: 'center',
-      render: (_: unknown, row, _idx) => (
+      render: (_: unknown, row) => location && (
           <Space size={0} onClick={e => e.stopPropagation()}>
             <Tooltip title="重命名">
               <Button size="small" type="text" icon={<EditOutlined style={{ fontSize: 12 }} />}
-                onClick={() => openRename(side, row.name, joinPath(side === 'local' ? localPath : remotePath, row.name))} />
+                onClick={() => openOp(location, 'rename', row.name)} />
             </Tooltip>
             <Popconfirm
               title="确认删除？"
               description={row.type === 'dir' ? '仅可删除空目录' : `删除文件 ${row.name}`}
               okText="删除" cancelText="取消" okButtonProps={{ danger: true }}
-              onConfirm={() => confirmDelete(side, row)}
+              onConfirm={async () => { await runOp(location, 'delete', row.name) }}
             >
               <Button size="small" type="text" icon={<DeleteOutlined style={{ fontSize: 12, color: '#FF453A' }} />} />
             </Popconfirm>
           </Space>
         )
     }
-  ]
+  ], [openOp, runOp])
 
-  // 稳定回调 + 列定义，配合 memo 化 PaneTable 隔离重渲染，保证右键/选择等交互流畅
-  const handleLocalDouble = useCallback(onLocalDouble, [localPath, remotePath, selectedServer])
-  const handleRemoteDouble = useCallback(onRemoteDouble, [localPath, remotePath, selectedServer])
   const handleLocalCtx = useCallback((e: React.MouseEvent, entry: DirEntry) => {
     e.preventDefault()
-    setCtxMenu({ x: e.clientX, y: e.clientY, side: 'local', entry })
-  }, [])
+    if (localLocation) setCtxMenu({ x: e.clientX, y: e.clientY, location: localLocation, entry })
+  }, [localLocation])
   const handleRemoteCtx = useCallback((e: React.MouseEvent, entry: DirEntry) => {
     e.preventDefault()
-    setCtxMenu({ x: e.clientX, y: e.clientY, side: 'remote', entry })
-  }, [])
-  const columnsLocal = useMemo(() => makeColumns('local'), [localPath, remotePath, selectedServer])
-  const columnsRemote = useMemo(() => makeColumns('remote'), [localPath, remotePath, selectedServer])
+    if (remoteLocation) setCtxMenu({ x: e.clientX, y: e.clientY, location: remoteLocation, entry })
+  }, [remoteLocation])
+  const columnsLocal = useMemo(() => makeColumns(localLocation), [makeColumns, localLocation])
+  const columnsRemote = useMemo(() => makeColumns(remoteLocation), [makeColumns, remoteLocation])
 
   return (
     <div style={{ padding: 24, height: '100%', display: 'flex', flexDirection: 'column', boxSizing: 'border-box', width: '100%', minHeight: 0, overflow: 'hidden' }}>
@@ -750,14 +824,17 @@ const FileTransfer: React.FC = () => {
             style={{ width: 300 }}
             placeholder="请选择服务器"
             value={selectedServer}
-            onChange={setSelectedServer}
+            onChange={changeServer}
+            allowClear
             options={servers.map(s => ({ value: s.id, label: `${s.name} (${s.host})` }))}
           />
-          {selectedServer && (
-            <Text style={{ fontSize: 12, color: '#30D158' }}>
-              <LinkOutlined style={{ marginRight: 4 }} />
-              {servers.find(s => s.id === selectedServer)?.host}
-            </Text>
+          {remoteServer && remoteServer.status !== 'online' && (
+            <Button
+              size="small"
+              icon={<LinkOutlined />}
+              loading={remoteServer.status === 'connecting'}
+              onClick={connectRemoteServer}
+            >连接 SSH</Button>
           )}
           <Space size={6}>
             <Text style={{ fontSize: 12 }}>并发数</Text>
@@ -784,11 +861,11 @@ const FileTransfer: React.FC = () => {
               styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: 12 } }}
               title={<Space size={6}><Text style={{ fontSize: 13 }}>本地</Text>{dirName(localPath) && <Tag style={{ borderRadius: 999 }}>{dirName(localPath)}</Tag>}</Space>}
           extra={<Space size={2}>
-            <Tooltip title="新建文件"><Button size="small" type="text" icon={<FileAddOutlined />} onClick={() => openTouch('local')} /></Tooltip>
-            <Tooltip title="新建文件夹"><Button size="small" type="text" icon={<FolderAddOutlined />} onClick={() => openMkdir('local')} /></Tooltip>
-            <Tooltip title="返回上级"><Button size="small" type="text" icon={<ArrowUpOutlined />} onClick={goLocalUp} /></Tooltip>
-            <Tooltip title="主目录"><Button size="small" type="text" icon={<HomeOutlined />} onClick={async () => { const r = await window.electronAPI.fileTransfer.homeLocal(); if (r.success && r.path) { setLocalPath(r.path); loadLocal(r.path) } }} /></Tooltip>
-            <Tooltip title="刷新"><Button size="small" type="text" icon={<ReloadOutlined />} onClick={() => loadLocal(localPath)} /></Tooltip>
+            <Tooltip title="新建文件"><Button size="small" type="text" icon={<FileAddOutlined />} onClick={() => openOp(localLocation, 'touch')} disabled={!localLocation} /></Tooltip>
+            <Tooltip title="新建文件夹"><Button size="small" type="text" icon={<FolderAddOutlined />} onClick={() => openOp(localLocation, 'mkdir')} disabled={!localLocation} /></Tooltip>
+            <Tooltip title="返回上级"><Button size="small" type="text" icon={<ArrowUpOutlined />} onClick={() => loadLocal(parentPath(localPath, windowsLocal))} disabled={!localLocation} /></Tooltip>
+            <Tooltip title="主目录"><Button size="small" type="text" icon={<HomeOutlined />} onClick={goLocalHome} /></Tooltip>
+            <Tooltip title="刷新"><Button size="small" type="text" icon={<ReloadOutlined />} onClick={() => loadLocal(localPath, true)} disabled={!localLocation} /></Tooltip>
           </Space>}
         >
           <div style={{ display: 'flex', gap: 4, marginBottom: 8, flexShrink: 0 }}>
@@ -802,13 +879,13 @@ const FileTransfer: React.FC = () => {
                 options={drives.map(d => ({ value: d, label: `${d} 盘` }))}
               />
             )}
-            <Input size="small" value={localPath} onChange={e => setLocalPath(e.target.value)}
-              onPressEnter={() => loadLocal(localPath)} style={{ fontSize: 12 }} />
-            <Button size="small" icon={<ArrowRightOutlined />} onClick={() => loadLocal(localPath)} />
+            <Input size="small" value={localInput} onChange={e => setLocalInput(e.target.value)}
+              onPressEnter={() => loadLocal(localInput)} style={{ fontSize: 12 }} />
+            <Button size="small" icon={<ArrowRightOutlined />} onClick={() => loadLocal(localInput)} />
           </div>
           {/* 内容区：内部滚动（容器内部永远需要滚动） */}
           <PaneTable
-            entries={localEntries} loading={localLoading}
+            entries={localDirectory?.entries ?? []} loading={localLoading}
             columns={columnsLocal}
             selectedKeys={localSel} onSelect={setLocalSel}
             onDouble={handleLocalDouble} onCtx={handleLocalCtx}
@@ -818,10 +895,10 @@ const FileTransfer: React.FC = () => {
         {/* 传输方向按钮 */}
         <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 8, flexShrink: 0 }}>
           <Tooltip title="上传选中文件（本地 → 远程）">
-            <Button icon={<CloudUploadOutlined />} size="large" style={{ borderColor: '#48484a', color: '#0A84FF' }} onClick={uploadSelected} disabled={localSel.length === 0} />
+            <Button icon={<CloudUploadOutlined />} size="large" style={{ borderColor: '#48484a', color: '#0A84FF' }} onClick={uploadSelected} disabled={!canTransfer || localSel.length === 0} />
           </Tooltip>
           <Tooltip title="下载选中文件（远程 → 本地）">
-            <Button icon={<CloudDownloadOutlined />} size="large" style={{ borderColor: '#48484a', color: '#30D158' }} onClick={downloadSelected} disabled={remoteSel.length === 0} />
+            <Button icon={<CloudDownloadOutlined />} size="large" style={{ borderColor: '#48484a', color: '#30D158' }} onClick={downloadSelected} disabled={!canTransfer || remoteSel.length === 0} />
           </Tooltip>
         </div>
 
@@ -831,25 +908,30 @@ const FileTransfer: React.FC = () => {
           styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: 12 } }}
           title={<Space size={6}><Text style={{ fontSize: 13 }}>远程</Text>{dirName(remotePath) && <Tag style={{ borderRadius: 999 }}>{dirName(remotePath)}</Tag>}</Space>}
           extra={<Space size={2}>
-            <Tooltip title="新建文件"><Button size="small" type="text" icon={<FileAddOutlined />} onClick={() => openTouch('remote')} disabled={!selectedServer} /></Tooltip>
-            <Tooltip title="新建文件夹"><Button size="small" type="text" icon={<FolderAddOutlined />} onClick={() => openMkdir('remote')} disabled={!selectedServer} /></Tooltip>
-            <Tooltip title="返回上级"><Button size="small" type="text" icon={<ArrowUpOutlined />} onClick={goRemoteUp} disabled={!selectedServer} /></Tooltip>
-            <Tooltip title="根目录"><Button size="small" type="text" icon={<HomeOutlined />} onClick={() => { if (selectedServer) { setRemotePath('/'); loadRemote(selectedServer, '/') } }} disabled={!selectedServer} /></Tooltip>
-            <Tooltip title="刷新"><Button size="small" type="text" icon={<ReloadOutlined />} onClick={() => selectedServer && loadRemote(selectedServer, remotePath)} disabled={!selectedServer} /></Tooltip>
+            <Tooltip title="新建文件"><Button size="small" type="text" icon={<FileAddOutlined />} onClick={() => openOp(remoteLocation, 'touch')} disabled={!remoteLocation} /></Tooltip>
+            <Tooltip title="新建文件夹"><Button size="small" type="text" icon={<FolderAddOutlined />} onClick={() => openOp(remoteLocation, 'mkdir')} disabled={!remoteLocation} /></Tooltip>
+            <Tooltip title="返回上级"><Button size="small" type="text" icon={<ArrowUpOutlined />} onClick={() => selectedServer && loadRemote(selectedServer, parentPath(remotePath))} disabled={!remoteLocation} /></Tooltip>
+            <Tooltip title="根目录"><Button size="small" type="text" icon={<HomeOutlined />} onClick={() => selectedServer && loadRemote(selectedServer, '/')} disabled={!selectedServer} /></Tooltip>
+            <Tooltip title="刷新"><Button size="small" type="text" icon={<ReloadOutlined />} onClick={() => selectedServer && loadRemote(selectedServer, remotePath, !!remoteDirectory)} disabled={!selectedServer || remoteLoading} /></Tooltip>
           </Space>}
         >
           <div style={{ display: 'flex', gap: 4, marginBottom: 8, flexShrink: 0 }}>
-            <Input size="small" value={remotePath} onChange={e => setRemotePath(e.target.value)}
-              onPressEnter={() => selectedServer && loadRemote(selectedServer, remotePath)} style={{ fontSize: 12 }} disabled={!selectedServer} />
-            <Button size="small" icon={<ArrowLeftOutlined />} onClick={() => selectedServer && loadRemote(selectedServer, remotePath)} disabled={!selectedServer} />
+            <Input size="small" value={remoteInput} onChange={e => setRemoteInput(e.target.value)}
+              onPressEnter={() => selectedServer && loadRemote(selectedServer, remoteInput)} style={{ fontSize: 12 }} disabled={!selectedServer} />
+            <Button size="small" icon={<ArrowLeftOutlined />} onClick={() => selectedServer && loadRemote(selectedServer, remoteInput)} disabled={!selectedServer} />
           </div>
           {/* 内容区：内部滚动（容器内部永远需要滚动） */}
           <PaneTable
-            entries={remoteEntries} loading={remoteLoading}
+            entries={remoteDirectory?.entries ?? []} loading={remoteLoading}
             columns={columnsRemote}
             selectedKeys={remoteSel} onSelect={setRemoteSel}
             onDouble={handleRemoteDouble} onCtx={handleRemoteCtx}
-            empty={!selectedServer ? <Empty description="请先选择服务器" style={{ padding: 40 }} /> : undefined}
+            empty={!remoteDirectory ? (
+              <Empty
+                description={remoteServer ? '连接 SSH 后打开远程目录' : '请先选择服务器'}
+                style={{ padding: 40 }}
+              />
+            ) : undefined}
           />
         </Card>
           </div>
@@ -898,14 +980,14 @@ const FileTransfer: React.FC = () => {
                       description={<div style={{ width: '100%' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 2 }}>
                           <span style={{ color: '#8e8e93', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginRight: 8 }}>
-                            <Tooltip title={task.remote}>{task.remote}</Tooltip>
+                            <Tooltip title={`${task.serverLabel} · ${task.remote}`}>{task.serverLabel} · {task.remote}</Tooltip>
                           </span>
                           <span style={{ color: '#8e8e93', flexShrink: 0 }}>{task.progress}%</span>
                         </div>
                         {(task.status === 'queued' || task.status === 'transferring') && (
                           <Progress percent={task.progress} size="small" showInfo={false} strokeColor={task.status === 'transferring' ? '#0A84FF' : '#8e8e93'} />
                         )}
-                        {task.status === 'error' && task.message && <Text style={{ fontSize: 11, color: '#FF453A' }}>{task.message}</Text>}
+                        {task.message && <Text type={task.status === 'error' ? 'danger' : 'secondary'} style={{ display: 'block', fontSize: 11 }}>{task.message}</Text>}
                       </div>}
                     />
                   </List.Item>
@@ -950,16 +1032,17 @@ const FileTransfer: React.FC = () => {
 
       {/* 文本编辑器（打开/编辑/保存）：按扩展名识别语言 → 语法高亮 + 语法检查 */}
       <Modal
-        title={editor ? <Space><FileTextOutlined style={{ color: '#0A84FF' }} /><span>{editor.name}</span><Tag style={{ borderRadius: 999 }}>{editor.side === 'local' ? '本地' : '远程'}</Tag>{editor && <Tag color="blue" style={{ borderRadius: 999 }}>{langForFile(editor.name)}</Tag>}</Space> : ''}
+        title={editor ? <Space><FileTextOutlined style={{ color: '#0A84FF' }} /><span>{editor.name}</span><Tag style={{ borderRadius: 999 }}>{editor.location.side === 'local' ? '本地' : '远程'}</Tag><Tag color="blue" style={{ borderRadius: 999 }}>{langForFile(editor.name)}</Tag></Space> : ''}
         open={!!editor}
-        onCancel={() => setEditor(null)}
+        onCancel={closeEditor}
+        destroyOnClose
         width={820}
         footer={<Space>
-          <Button onClick={() => setEditor(null)}>取消</Button>
-          <Button type="primary" loading={editorSaving} onClick={saveEditor} disabled={editorLoading}>保存</Button>
+          <Button onClick={closeEditor} disabled={editorSaving}>取消</Button>
+          <Button type="primary" loading={editorSaving} onClick={saveEditor} disabled={editorContent === null}>保存</Button>
         </Space>}
       >
-        {editorLoading ? <div style={{ textAlign: 'center', padding: 40 }}><Spin /></div> : (
+        {editorContent === null ? <div style={{ textAlign: 'center', padding: 40 }}><Spin /></div> : (
           <Editor
             height="420px"
             // 大文件关闭语法高亮（Monaco 对超大文本的 tokenize 会卡顿），仅保留纯文本编辑
@@ -981,6 +1064,7 @@ const FileTransfer: React.FC = () => {
               wordWrap: 'on',
               scrollBeyondLastLine: false,
               automaticLayout: true,
+              readOnly: editorSaving,
               tabSize: 2,
               lineNumbersMinChars: 3,
               padding: { top: 8 }
@@ -994,12 +1078,14 @@ const FileTransfer: React.FC = () => {
         title={opModal?.kind === 'rename' ? '重命名' : opModal?.kind === 'touch' ? '新建文件' : '新建文件夹'}
         open={!!opModal}
         onOk={submitOp}
-        onCancel={() => setOpModal(null)}
+        onCancel={() => { if (!opPendingRef.current) setOpModal(null) }}
+        confirmLoading={opPending}
         okText="确定" cancelText="取消"
         width={360}
       >
         <Input
           value={opName}
+          disabled={opPending}
           onChange={e => setOpName(e.target.value)}
           placeholder="请输入名称"
           onPressEnter={submitOp}

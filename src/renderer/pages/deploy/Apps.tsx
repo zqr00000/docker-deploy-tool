@@ -106,8 +106,8 @@ const Apps: React.FC = () => {
     return serverMap.get(serverId) || serverId
   }, [serverMap])
 
-  const getTemplateName = useCallback((templateId: string) => {
-    if (templateId === 'custom') return t('app.custom')
+  const getTemplateName = useCallback((templateId: string | null) => {
+    if (!templateId || templateId === 'custom') return t('app.custom')
     return templateMap.get(templateId) || templateId
   }, [templateMap, t])
 
@@ -263,7 +263,7 @@ const Apps: React.FC = () => {
       title: t('app.template'),
       dataIndex: 'templateId',
       key: 'templateId',
-      render: (templateId: string) => getTemplateName(templateId)
+      render: (templateId: string | null) => getTemplateName(templateId)
     },
     {
       title: t('app.status'),

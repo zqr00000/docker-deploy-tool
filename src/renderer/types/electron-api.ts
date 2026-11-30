@@ -65,7 +65,7 @@ export interface App {
   id: string
   name: string
   serverId: string
-  templateId: string
+  templateId: string | null
   projectPath: string
   status: 'running' | 'stopped' | 'deploying' | 'error'
   containerIds: string
@@ -805,6 +805,7 @@ export interface ElectronAPI {
       result: CommandExecutionResult | null
     }>
     getConnectionStatus: (serverId: string) => Promise<'online' | 'offline' | 'connecting'>
+    getAllConnectionStatuses: () => Promise<Record<string, 'online' | 'offline' | 'connecting'>>
     checkSystemEnvironment: (serverId: string, requirements?: HardwareRequirements) => Promise<SystemCheckResult>
     getSystemInfo: (serverId: string) => Promise<SystemInfo | null>
     getHardwareInfo: (serverId: string) => Promise<HardwareInfo | null>
@@ -836,6 +837,7 @@ export interface ElectronAPI {
     stop: (appId: string) => Promise<{ success: boolean; message: string }>
     restart: (appId: string) => Promise<{ success: boolean; message: string }>
     updateCompose: (appId: string, dockerCompose?: string) => Promise<{ success: boolean; message: string }>
+    getCompose: (appId: string) => Promise<string>
     getContainers: (serverId: string, projectPath: string) => Promise<ContainerInfo[]>
     getLogs: (serverId: string, projectPath: string, lines?: number) => Promise<string>
     getContainerStats: (serverId: string, containerId: string) => Promise<ContainerStats | null>

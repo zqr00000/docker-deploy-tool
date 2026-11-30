@@ -133,7 +133,7 @@ function createWindow(): void {
   })
 }
 
-app.whenReady().then(() => {
+function initializeApplication(): void {
   log.info('App ready')
 
   initDatabase()
@@ -150,7 +150,23 @@ app.whenReady().then(() => {
       createWindow()
     }
   })
-})
+}
+
+if (app.requestSingleInstanceLock()) {
+  app.on('second-instance', () => {
+    if (!mainWindow) return
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  })
+  void app.whenReady().then(initializeApplication).catch((error: unknown) => {
+    log.error('Application initialization failed:', error)
+    dialog.showErrorBox('云舵启动失败', (error as Error).message)
+    app.quit()
+  })
+} else {
+  app.quit()
+}
 
 app.on('window-all-closed', () => {
   log.info('All windows closed')
@@ -716,7 +732,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('app:delete', (_, id: string) => {
     try {
       const appInfo = appQueries.getById(id)
-      appQueries.delete(id)
+      appDeployService.deleteAppRecord(id)
       auditLogService.log({
         action: 'app_delete',
         targetType: 'app',
@@ -734,6 +750,7 @@ function registerIpcHandlers(): void {
         status: 'failure',
         details: (error as Error).message
       })
+      throw error
     }
   })
 
@@ -755,17 +772,6 @@ function registerIpcHandlers(): void {
         details: result.message,
         serverId: options.serverId
       })
-      // 记录部署历史
-      if (result.success && result.appId) {
-        deployHistoryService.recordDeployment({
-          appId: result.appId,
-          appName: options.appName,
-          serverId: options.serverId,
-          dockerCompose: options.dockerCompose,
-          envVariables: options.envVariables ? JSON.stringify(options.envVariables) : undefined,
-          status: result.success ? 'success' : 'failure'
-        })
-      }
       return result
     } catch (error) {
       log.error('app:deploy error:', error)
@@ -885,16 +891,6 @@ function registerIpcHandlers(): void {
         details: result.message,
         serverId: appInfo?.serverId
       })
-      // 记录更新历史
-      if (result.success && dockerCompose) {
-        deployHistoryService.recordDeployment({
-          appId,
-          appName: appInfo?.name || 'Unknown',
-          serverId: appInfo?.serverId || '',
-          dockerCompose,
-          status: 'success'
-        })
-      }
       return result
     } catch (error) {
       log.error('app:updateCompose error:', error)
@@ -908,6 +904,8 @@ function registerIpcHandlers(): void {
       return { success: false, message: (error as Error).message }
     }
   })
+
+  ipcMain.handle('app:getCompose', (_, appId: string) => appDeployService.getLiveCompose(appId))
 
   ipcMain.handle('app:getContainers', async (_, serverId: string, projectPath: string) => {
     try {
@@ -1050,14 +1048,20 @@ function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('config:export', async (_, filePath: string) => {
+    const tempPath = path.join(path.dirname(filePath), `.yunduo-config-${generateId()}.tmp`)
     try {
       const configData = configQueries.exportConfig()
       const jsonContent = JSON.stringify(configData, null, 2)
-      await writeFile(filePath, jsonContent, 'utf-8')
+      await writeFile(tempPath, jsonContent, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+      await fs.promises.rename(tempPath, filePath)
       return { success: true, message: '配置导出成功' }
     } catch (error) {
       log.error('config:export error:', error)
       return { success: false, message: `导出失败: ${(error as Error).message}` }
+    } finally {
+      await fs.promises.unlink(tempPath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') log.warn('Could not remove temporary config file:', error)
+      })
     }
   })
 
@@ -1866,18 +1870,21 @@ function registerIpcHandlers(): void {
     const target = (localPath || '').trim()
     if (!target) return { success: false, message: '路径不能为空' }
     try {
-      const entries = fs.readdirSync(target, { withFileTypes: true })
-        .filter(x => x.name !== '.' && x.name !== '..')
-        .map(x => {
-          const stat = (() => { try { return fs.statSync(path.join(target, x.name)) } catch { return null } })()
+      const list = await fs.promises.readdir(target, { withFileTypes: true })
+      const entries = []
+      for (let offset = 0; offset < list.length; offset += 32) {
+        const batch = await Promise.all(list.slice(offset, offset + 32).map(async entry => {
+          const stat = await fs.promises.lstat(path.join(target, entry.name)).catch(() => undefined)
           return {
-            name: x.name,
-            type: x.isDirectory() ? 'dir' as const : 'file' as const,
-            size: stat?.size || 0,
-            mtime: stat?.mtimeMs || 0
+            name: entry.name,
+            type: entry.isDirectory() ? 'dir' as const : 'file' as const,
+            size: stat?.size ?? 0,
+            mtime: stat?.mtimeMs ?? 0
           }
-        })
-        .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1))
+        }))
+        entries.push(...batch)
+      }
+      entries.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1))
       return { success: true, entries }
     } catch (error) {
       log.error('fileTrans:listLocal error:', error)
@@ -1920,25 +1927,26 @@ function registerIpcHandlers(): void {
   ipcMain.handle('fileTrans:localOp', async (_, op: 'mkdir' | 'touch' | 'rename' | 'delete', target: string, to?: string) => {
     try {
       if (op === 'mkdir') {
-        fs.mkdirSync(target, { recursive: false })
+        await fs.promises.mkdir(target)
         return { success: true, message: '目录已创建' }
       }
       if (op === 'touch') {
         // flag 'wx'：文件已存在时抛错，避免覆盖已有内容
-        fs.writeFileSync(target, '', { flag: 'wx' })
+        await writeFile(target, '', { flag: 'wx' })
         return { success: true, message: '文件已创建' }
       }
       if (op === 'rename') {
         if (!to) return { success: false, message: '目标名不能为空' }
-        fs.renameSync(target, to)
+        await fs.promises.rename(target, to)
         return { success: true, message: '重命名成功' }
       }
       // delete：目录仅允许空目录（rmdir），文件直接删除，避免误删非空目录
-      const stat = fs.statSync(target)
+      if (op !== 'delete') return { success: false, message: '不支持的文件操作' }
+      const stat = await fs.promises.lstat(target)
       if (stat.isDirectory()) {
-        fs.rmdirSync(target)
+        await fs.promises.rmdir(target)
       } else {
-        fs.unlinkSync(target)
+        await fs.promises.unlink(target)
       }
       return { success: true, message: '已删除' }
     } catch (error) {
@@ -1960,9 +1968,24 @@ function registerIpcHandlers(): void {
   // 读取本地文件（文本，超 50MB 拒绝：避免大文件读入内存导致卡顿/崩溃）
   ipcMain.handle('fileTrans:readLocal', async (_, filePath: string) => {
     try {
-      const stat = fs.statSync(filePath)
-      if (stat.size > 50 * 1024 * 1024) return { success: false, message: '文件超过 50MB，请使用终端处理' }
-      return { success: true, content: fs.readFileSync(filePath, 'utf-8') }
+      const limit = 50 * 1024 * 1024
+      const stat = await fs.promises.stat(filePath)
+      if (!stat.isFile()) return { success: false, message: '只支持查看和编辑普通文本文件' }
+      if (stat.size > limit) return { success: false, message: '文件超过 50MB，请使用终端处理' }
+      const chunks: Buffer[] = []
+      let size = 0
+      for await (const chunk of fs.createReadStream(filePath, { end: limit })) {
+        chunks.push(chunk)
+        size += chunk.length
+        if (size > limit) return { success: false, message: '文件超过 50MB，请使用终端处理' }
+      }
+      const data = Buffer.concat(chunks, size)
+      try {
+        if (data.includes(0)) throw new Error('Binary data')
+        return { success: true, content: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data) }
+      } catch {
+        return { success: false, message: '文件不是有效的 UTF-8 文本，请使用其他编辑器处理' }
+      }
     } catch (error) {
       log.error('fileTrans:readLocal error:', error)
       return { success: false, message: (error as Error).message }
@@ -1972,7 +1995,7 @@ function registerIpcHandlers(): void {
   // 写入本地文件（文本）
   ipcMain.handle('fileTrans:writeLocal', async (_, filePath: string, content: string) => {
     try {
-      fs.writeFileSync(filePath, content, 'utf-8')
+      await writeFile(filePath, content, 'utf-8')
       return { success: true, message: '已保存' }
     } catch (error) {
       log.error('fileTrans:writeLocal error:', error)
@@ -1980,7 +2003,7 @@ function registerIpcHandlers(): void {
     }
   })
 
-  // 读取远端文件（文本，超 2MB 拒绝）
+  // 读取远端文本文件
   ipcMain.handle('fileTrans:readRemote', async (_, serverId: string, remotePath: string) => {
     try {
       return await sshService.readRemoteFile(serverId, remotePath)
@@ -2002,41 +2025,48 @@ function registerIpcHandlers(): void {
   })
 
   // 日志流 IPC 处理器
-  const logStreams = new Map<string, boolean>()
+  const logStreams = new Map<string, AbortController>()
 
-  ipcMain.handle('logs:start', async (_, serverId: string, containerId: string, options: { tail?: number; follow?: boolean } = {}) => {
+  ipcMain.handle('logs:start', async (event, serverId: string, containerId: string, options: { tail?: number; follow?: boolean } = {}) => {
+    const streamId = `${serverId}:${containerId}`
+    logStreams.get(streamId)?.abort()
+    const controller = new AbortController()
+    const sender = event.sender
+    logStreams.set(streamId, controller)
+    const dispose = () => {
+      if (logStreams.get(streamId) === controller) logStreams.delete(streamId)
+      sender.removeListener('destroyed', dispose)
+      controller.abort()
+    }
+    sender.once('destroyed', dispose)
+    controller.signal.addEventListener('abort', () => sender.removeListener('destroyed', dispose), { once: true })
     try {
-      const streamId = `${serverId}:${containerId}`
-      
-      // 如果已经在流式传输，先停止
-      if (logStreams.get(streamId)) {
-        logStreams.set(streamId, false)
-      }
-
-      logStreams.set(streamId, true)
-
       const result = await sshService.getContainerLogs(
         serverId,
         containerId,
         options,
         (data) => {
-          if (logStreams.get(streamId)) {
-            mainWindow?.webContents.send('logs:data', streamId, data)
+          if (logStreams.get(streamId) === controller && !sender.isDestroyed()) {
+            sender.send('logs:data', streamId, data)
           }
         },
         (data) => {
-          if (logStreams.get(streamId)) {
-            mainWindow?.webContents.send('logs:error', streamId, data)
+          if (logStreams.get(streamId) === controller && !sender.isDestroyed()) {
+            sender.send('logs:error', streamId, data)
           }
         },
         (code) => {
-          logStreams.delete(streamId)
-          mainWindow?.webContents.send('logs:close', streamId, code)
-        }
+          if (logStreams.get(streamId) !== controller) return
+          dispose()
+          if (!sender.isDestroyed()) sender.send('logs:close', streamId, code)
+        },
+        controller.signal
       )
 
+      if (!result.success) dispose()
       return result
     } catch (error) {
+      dispose()
       log.error('logs:start error:', error)
       return { success: false, message: (error as Error).message }
     }
@@ -2044,8 +2074,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('logs:stop', (_, serverId: string, containerId: string) => {
     const streamId = `${serverId}:${containerId}`
-    logStreams.set(streamId, false)
+    const controller = logStreams.get(streamId)
     logStreams.delete(streamId)
+    controller?.abort()
     return { success: true }
   })
 

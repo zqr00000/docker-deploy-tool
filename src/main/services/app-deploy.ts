@@ -1,8 +1,9 @@
 import log from 'electron-log'
 import * as yaml from 'js-yaml'
 import { sshService } from '../ssh'
-import { appQueries, serverQueries } from '../database'
+import { appQueries, deploymentHistoryQueries, serverQueries } from '../database'
 import { randomUUID } from 'crypto'
+import { posix } from 'path'
 import { shQuote, validatePath, validateEnvName, assertSafe, validateDockerRef } from '../utils/shell'
 
 export interface EnvVariable {
@@ -80,6 +81,38 @@ export interface ComposeEnvInfo {
   composeVersion: string
 }
 
+const COMPOSE_FILE = 'docker-compose.yml'
+const COMPOSE_OPERATION_TIMEOUT = 10 * 60 * 1000
+
+export function serializeComposeEnv(variables: EnvVariable[]): string {
+  const values = new Map<string, string>()
+  for (const { name, value } of variables) {
+    const key = name.trim()
+    if (!key) continue
+    if (!validateEnvName(key)) throw new Error(`非法的环境变量名: ${key}`)
+    if (/[\u0000-\u0007\u000b\u000e-\u001f]/.test(value)) {
+      throw new Error(`环境变量 ${key} 含有无效控制字符`)
+    }
+    values.set(key, value)
+  }
+  return Array.from(values, ([key, value]) =>
+    `${key}=${JSON.stringify(value).replace(/\$/g, () => '$$')}`
+  ).join('\n')
+}
+
+function composeCommand(projectPath: string, command: string, args: string, file = COMPOSE_FILE): string {
+  return `cd ${shQuote(projectPath)} && ${command} -f ${shQuote(file)} ${args}`
+}
+
+function containerArg(containerId: string): string {
+  assertSafe(validateDockerRef(containerId, '容器 ID 或名称'))
+  return shQuote(containerId)
+}
+
+function logTail(lines: number): number {
+  return Number.isSafeInteger(lines) && lines >= 0 ? lines : 100
+}
+
 /**
  * 根据 Compose 版本规范化 compose 内容：
  * - Compose V1：需要 version 键（无则补上）
@@ -114,7 +147,8 @@ function resolveComposeEnv(
     const parts = expr.split(':-')
     const name = parts[0].trim()
     const def = parts.length > 1 ? parts.slice(1).join(':-') : undefined
-    if (envMap.has(name)) return envMap.get(name) ?? ''
+    const configured = envMap.get(name)
+    if (configured !== undefined && (configured !== '' || def === undefined)) return configured
     if (def !== undefined) return def
     unresolvedNames.push(name)
     return match // 保留占位符，表示未解析
@@ -126,6 +160,26 @@ class AppDeployService {
   // Compose 环境检测缓存（每台服务器 10 分钟），避免每次操作重复探测
   private composeEnvCache = new Map<string, { info: ComposeEnvInfo; expiresAt: number }>()
   private readonly composeEnvCacheTtl = 10 * 60 * 1000
+  private activeProjects = new Set<string>()
+
+  private projectKey(serverId: string, projectPath: string): string {
+    return JSON.stringify([serverId, posix.resolve('/', projectPath)])
+  }
+
+  private async withProjectOperation<T extends { success: boolean; message: string }>(
+    serverId: string,
+    projectPath: string,
+    operation: () => Promise<T>
+  ): Promise<T | { success: false; message: string }> {
+    const key = this.projectKey(serverId, projectPath)
+    if (this.activeProjects.has(key)) return { success: false, message: '该部署路径正在执行其他应用操作' }
+    this.activeProjects.add(key)
+    try {
+      return await operation()
+    } finally {
+      this.activeProjects.delete(key)
+    }
+  }
 
   /**
    * 自动检测服务器上的 Docker 与 Compose 版本，决定使用 docker compose（V2）还是 docker-compose（V1）
@@ -196,7 +250,6 @@ class AppDeployService {
       dockerVersion,
       composeVersion: ''
     }
-    this.composeEnvCache.set(serverId, { info: fallback, expiresAt: Date.now() + this.composeEnvCacheTtl })
     log.warn(`Server ${serverId}: compose command not detected (v2Exit=${v2Exit}, v1Exit=${v1Exit}), falling back to docker-compose`)
     return fallback
   }
@@ -211,6 +264,7 @@ class AppDeployService {
 
   private async getComposeCommand(serverId: string): Promise<string> {
     const env = await this.detectComposeEnvironment(serverId)
+    if (env.type === 'unknown') throw new Error('服务器未检测到可用的 Docker Compose')
     return env.command
   }
 
@@ -246,7 +300,7 @@ class AppDeployService {
     // 环境变量合并：用户显式值优先，其次由 compose 中的 ${VAR:-default} 兜底
     const envMap = new Map<string, string>()
     for (const v of envVariables || []) {
-      if (v && v.name) envMap.set(v.name, v.value || '')
+      if (v?.name.trim()) envMap.set(v.name.trim(), v.value)
     }
 
     const items: ComposeImageCheckItem[] = []
@@ -280,7 +334,10 @@ class AppDeployService {
         continue
       }
 
-      const invalid = validateDockerRef(imageRef, `服务 ${serviceName} 的镜像`)
+      const [imageName, digest, extraDigest] = imageRef.split('@')
+      const invalid = validateDockerRef(imageName, `服务 ${serviceName} 的镜像`) ||
+        (extraDigest !== undefined || (digest !== undefined && !/^sha256:[a-f0-9]{64}$/i.test(digest))
+          ? `服务 ${serviceName} 的镜像摘要无效` : null)
       if (invalid) {
         item.reason = invalid
         items.push(item)
@@ -295,11 +352,15 @@ class AppDeployService {
 
     // 批量检查镜像存在性（单次 SSH 往返，避免逐镜像串行）；引用均已通过 validateDockerRef 白名单校验
     if (checkList.length > 0) {
-      let batchCmd = ''
-      for (const c of checkList) {
-        batchCmd += `docker image inspect ${c.image} >/dev/null 2>&1 && echo "EXISTS|${c.image}" || echo "MISSING|${c.image}"; `
-      }
+      const imageRefs = new Set(checkList.map(c => c.image))
+      const checks = [...imageRefs].map(image =>
+        `docker image inspect ${shQuote(image)} >/dev/null 2>&1 && echo "EXISTS|${image}" || echo "MISSING|${image}"`
+      )
+      const batchCmd = `docker info >/dev/null && { ${checks.join('; ')}; }`
       const result = await sshService.executeCommand(serverId, batchCmd, 0, 500, 60000)
+      if (!result.success) {
+        return { success: false, services: [], message: result.stderr.trim() || '无法查询服务器上的 Docker 镜像' }
+      }
       const statusMap = new Map<string, boolean>()
       for (const line of result.stdout.trim().split('\n').filter(l => l.trim())) {
         const sep = line.indexOf('|')
@@ -310,7 +371,11 @@ class AppDeployService {
         else if (status === 'MISSING') statusMap.set(ref, false)
       }
       for (const c of checkList) {
-        c.item.exists = statusMap.get(c.image) === true
+        const exists = statusMap.get(c.image)
+        if (exists === undefined) {
+          return { success: false, services: [], message: '镜像检查结果不完整，请重试' }
+        }
+        c.item.exists = exists
       }
     }
 
@@ -332,398 +397,364 @@ class AppDeployService {
     options: DeployOptions,
     onProgress?: (info: { percent: number; stage: string; message: string }) => void
   ): Promise<DeployResult> {
-    const { serverId, appName, dockerCompose, projectPath, templateId, envVariables } = options
-    // 进度上报：异常不影响部署流程本身
+    const { serverId, appName, dockerCompose, templateId } = options
     const report = (percent: number, stage: string, message: string) => {
       try {
         onProgress?.({ percent, stage, message })
-      } catch { /* ignore */ }
+      } catch (error) {
+        log.debug('Could not send deployment progress:', error)
+      }
     }
-
-    log.info(`Starting deployment of app ${appName} to server ${serverId}`)
 
     if (!sshService.isConnected(serverId)) {
-      return { success: false, message: 'Server not connected. Please connect to the server first.' }
+      return { success: false, message: '服务器未连接，请先连接服务器' }
     }
 
-    // projectPath 来自渲染层输入，拼入 shell 前必须校验（防命令注入/路径穿越）
+    let projectPath: string
+    let envFile: string
+    const pullServices = options.pullServices === undefined ? undefined : [...new Set(options.pullServices)]
     try {
-      assertSafe(validatePath(projectPath, '项目路径'))
-    } catch (pathError) {
-      return { success: false, message: (pathError as Error).message }
-    }
-    const invalidEnv = (envVariables || []).find(v => v.name && v.name.trim() && !validateEnvName(v.name.trim()))
-    if (invalidEnv) {
-      return { success: false, message: `非法的环境变量名: ${invalidEnv.name}（仅允许字母、数字、下划线，且不能以数字开头）` }
-    }
-
-    const server = serverQueries.getById(serverId)
-    if (!server) {
-      return { success: false, message: 'Server not found' }
-    }
-
-    const appId = randomUUID()
-
-    try {
-      appQueries.insert({
-        id: appId,
-        name: appName,
-        serverId,
-        templateId: templateId || 'custom',
-        projectPath,
-        status: 'deploying',
-        containerIds: '[]'
-      })
-    } catch (insertError) {
-      log.error('Failed to insert app record:', insertError)
-      return { success: false, message: `Failed to create app record: ${(insertError as Error).message}` }
-    }
-
-    try {
-      report(10, 'prepare', '创建远程目录')
-      const dirsResult = await this.ensureDirectory(serverId, projectPath)
-      if (!dirsResult.success) {
-        this.updateAppStatus(appId, 'error', '[]')
-        return { success: false, appId, message: `Failed to create directory: ${dirsResult.message}` }
-      }
-
-      report(25, 'upload', '上传 docker-compose.yml')
-      log.info(`Uploading docker-compose.yml to ${projectPath}`)
-      // 自动检测 Compose 版本并按版本规范化内容（V1 保留/补充 version 键，V2 移除）
-      const composeEnv = await this.detectComposeEnvironment(serverId)
-      const normalizedCompose = normalizeComposeContent(dockerCompose, composeEnv.type)
-      const uploadResult = await sshService.uploadContent(serverId, normalizedCompose, `${projectPath}/docker-compose.yml`)
-      if (!uploadResult.success) {
-        this.updateAppStatus(appId, 'error', '[]')
-        return { success: false, appId, message: `Failed to upload docker-compose.yml: ${uploadResult.message}` }
-      }
-
-      if (envVariables && envVariables.length > 0) {
-        report(40, 'upload', '上传 .env 环境变量')
-        log.info(`Generating .env file for ${appName}`)
-        const envContent = envVariables
-          .filter(v => v.name.trim())
-          .map(v => `${v.name}=${v.value || ''}`)
-          .join('\n')
-
-        const envUploadResult = await sshService.uploadContent(serverId, envContent, `${projectPath}/.env`)
-        if (!envUploadResult.success) {
-          this.updateAppStatus(appId, 'error', '[]')
-          return { success: false, appId, message: `Failed to upload .env file: ${envUploadResult.message}` }
-        }
-      }
-
-      report(55, 'pull', '拉取 Docker 镜像（可能需要较长时间）')
-      log.info(`Pulling Docker images for ${appName}`)
-      // 部署前已校验镜像：只拉取用户选择「在线拉取」的服务，选择「自行上传」的服务跳过，
-      // 避免离线环境下 compose pull 因缺少远程镜像导致整个拉取命令失败
-      let pullResult: { success: boolean; stdout: string; stderr: string }
-      if (options.pullServices === undefined) {
-        pullResult = await sshService.executeCommand(serverId, `cd ${shQuote(projectPath)} && ${composeEnv.command} --env-file .env pull 2>/dev/null || ${composeEnv.command} pull`)
-      } else {
-        // 服务名白名单：字母数字、点、下划线、连字符，杜绝注入
-        const servicesToPull = (options.pullServices || []).filter(s => /^[a-zA-Z0-9_.-]+$/.test(s))
-        if (servicesToPull.length === 0) {
-          log.info(`Skipping docker pull for ${appName}: all services use uploaded or existing images`)
-          pullResult = { success: true, stdout: '', stderr: '' }
-        } else {
-          const pullServicesArg = servicesToPull.join(' ')
-          pullResult = await sshService.executeCommand(serverId, `cd ${shQuote(projectPath)} && ${composeEnv.command} --env-file .env pull ${pullServicesArg} 2>/dev/null || ${composeEnv.command} pull ${pullServicesArg}`)
-        }
-      }
-      if (!pullResult.success) {
-        log.warn(`Docker pull warning: ${pullResult.stderr}`)
-      }
-
-      report(75, 'up', '启动容器')
-      log.info(`Starting containers for ${appName}`)
-      const deployResult = await sshService.executeCommand(serverId, `cd ${shQuote(projectPath)} && ${composeEnv.command} --env-file .env up -d 2>/dev/null || ${composeEnv.command} up -d`)
-      if (!deployResult.success) {
-        this.updateAppStatus(appId, 'error', '[]')
-        return { success: false, appId, message: `Failed to start containers: ${deployResult.stderr}` }
-      }
-
-      await new Promise(resolve => setTimeout(resolve, 3000))
-
-      report(90, 'inspect', '获取容器列表')
-      const containerIds = await this.getContainerIds(serverId, projectPath, appName)
-      this.updateAppStatus(appId, 'running', JSON.stringify(containerIds))
-
-      log.info(`App ${appName} deployed successfully with containers: ${containerIds.join(', ')}`)
-      return {
-        success: true,
-        appId,
-        message: 'Application deployed successfully',
-        containerIds
+      this.assertProjectPath(options.projectPath)
+      projectPath = posix.normalize(options.projectPath).replace(/\/$/, '')
+      if (!projectPath) throw new Error('部署路径不能是服务器根目录')
+      if (!dockerCompose.trim()) throw new Error('Compose 配置不能为空')
+      envFile = serializeComposeEnv(options.envVariables ?? [])
+      if (pullServices?.some(service => !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(service))) {
+        throw new Error('待拉取的 Compose 服务名无效')
       }
     } catch (error) {
-      const err = error as Error
-      log.error(`Deployment error for ${appName}:`, err)
-      this.updateAppStatus(appId, 'error', '[]')
-      return { success: false, appId, message: `Deployment failed: ${err.message}` }
+      return { success: false, message: (error as Error).message }
     }
+
+    if (!serverQueries.getById(serverId)) {
+      return { success: false, message: '服务器不存在' }
+    }
+
+    return this.withProjectOperation(serverId, projectPath, async () => {
+      let appId: string | undefined
+      try {
+        const existing = appQueries.getByServerId(serverId).filter(app =>
+          this.projectKey(serverId, app.projectPath) === this.projectKey(serverId, projectPath)
+        )
+        const [previous] = existing
+        if (existing.length && !(existing.length === 1 && previous.status === 'error' &&
+          previous.name === appName && previous.containerIds === '[]')) {
+          throw new Error('该服务器上的部署路径已被应用使用，请在应用详情中更新配置')
+        }
+
+        report(10, 'prepare', '检查 Docker Compose 和远程目录')
+        const composeEnv = await this.detectComposeEnvironment(serverId)
+        if (composeEnv.type === 'unknown') throw new Error('服务器未检测到可用的 Docker Compose')
+        await this.runProjectCommand(serverId, `mkdir -p -- ${shQuote(projectPath)}`, '无法创建部署目录')
+        if (!previous) {
+          const configPath = shQuote(`${projectPath}/${COMPOSE_FILE}`)
+          await this.runProjectCommand(
+            serverId,
+            `[ ! -e ${configPath} ] && [ ! -L ${configPath} ]`,
+            '部署路径已存在 docker-compose.yml，请选择其他目录'
+          )
+        }
+
+        if (previous) {
+          appQueries.update(previous.id, { templateId: templateId || null, status: 'deploying' })
+          appId = previous.id
+        } else {
+          const newId = randomUUID()
+          appQueries.insert({
+            id: newId, name: appName, serverId, templateId: templateId || null,
+            projectPath, status: 'deploying', containerIds: '[]'
+          })
+          appId = newId
+        }
+
+        const effectiveEnv = envFile || await this.readProjectEnv(serverId, projectPath)
+        report(25, 'upload', '上传并校验 Compose 配置')
+        await this.applyProjectConfiguration(
+          serverId, projectPath, composeEnv, dockerCompose, envFile || undefined, pullServices, report
+        )
+        report(90, 'inspect', '获取容器列表')
+        const containerIds = await this.getContainerIds(serverId, projectPath, composeEnv.command)
+        appQueries.update(appId, { status: 'running', containerIds: JSON.stringify(containerIds) })
+        const recorded = this.recordProjectRevision({ id: appId, name: appName, serverId }, dockerCompose, effectiveEnv)
+        return { success: true, appId, message: recorded ? '应用部署成功' : '应用部署成功，部署历史保存失败', containerIds }
+      } catch (error) {
+        log.error(`Deployment error for ${appName}:`, error)
+        if (appId) this.markAppError(appId)
+        return { success: false, appId, message: (error as Error).message }
+      }
+    })
   }
 
-  private async ensureDirectory(serverId: string, path: string): Promise<{ success: boolean; message: string }> {
-    this.assertProjectPath(path)
-    const quoted = shQuote(path)
-    const checkCmd = `if [ -d ${quoted} ]; then echo "exists"; else mkdir -p ${quoted}; fi`
-    const result = await sshService.executeCommand(serverId, checkCmd)
-
-    if (result.success) {
-      return { success: true, message: 'Directory ready' }
+  private async runProjectCommand(
+    serverId: string,
+    command: string,
+    failure: string,
+    timeout = 30000
+  ): Promise<string> {
+    const result = await sshService.executeCommand(serverId, command, 0, 1000, timeout)
+    if (!result.success) {
+      const detail = result.stderr.trim() || result.stdout.trim()
+      throw new Error(detail ? `${failure}: ${detail}` : failure)
     }
-
-    const createResult = await sshService.executeCommand(serverId, `mkdir -p ${quoted}`)
-
-    if (createResult.success) {
-      return { success: true, message: 'Directory created' }
-    }
-
-    return { success: false, message: createResult.stderr || 'Failed to create directory' }
+    return result.stdout
   }
 
-  private async getContainerIds(serverId: string, projectPath: string, appName: string): Promise<string[]> {
-    const composeCmd = await this.getComposeCommand(serverId)
-    const psResult = await sshService.executeCommand(
-      serverId,
-      `cd ${shQuote(projectPath)} && ${composeCmd} ps -aq`
+  private async uploadProjectFile(serverId: string, path: string, content: string): Promise<void> {
+    const result = await sshService.uploadContent(serverId, content, path)
+    if (!result.success) throw new Error(`无法上传 ${posix.basename(path)}: ${result.message}`)
+  }
+
+  private async applyProjectConfiguration(
+    serverId: string,
+    projectPath: string,
+    env: ComposeEnvInfo,
+    dockerCompose: string | undefined,
+    envFile: string | undefined,
+    pullServices?: string[],
+    report?: (percent: number, stage: string, message: string) => void
+  ): Promise<void> {
+    const run = (args: string, failure: string, timeout?: number) => this.runProjectCommand(
+      serverId, `cd ${shQuote(projectPath)} && ${args}`, failure, timeout
     )
+    const suffix = randomUUID()
+    const stagedCompose = dockerCompose === undefined ? COMPOSE_FILE : `.compose-${suffix}.yml`
+    const stagedEnv = `.env-${suffix}`
+    const backupEnv = `${stagedEnv}.bak`
+    let envSwapped = false
+    let configPublished = false
+    let keepEnvBackup = false
 
-    if (!psResult.success || !psResult.stdout.trim()) {
-      return []
+    try {
+      if (dockerCompose !== undefined) {
+        await this.uploadProjectFile(serverId, `${projectPath}/${stagedCompose}`, normalizeComposeContent(dockerCompose, env.type))
+      }
+      if (envFile !== undefined) {
+        await run(`umask 077 && touch -- ${stagedEnv}`, '无法创建临时环境文件')
+        await this.uploadProjectFile(serverId, `${projectPath}/${stagedEnv}`, envFile)
+        await run(
+          `( [ ! -e .env ] && [ ! -L .env ] || cp -pP -- .env ${backupEnv} ) && mv -fT -- ${stagedEnv} .env`,
+          '无法替换部署环境文件'
+        )
+        envSwapped = true
+      }
+
+      await run(`${env.command} -f ${stagedCompose} config --quiet`, 'Compose 配置校验失败')
+      if (pullServices === undefined || pullServices.length) {
+        report?.(55, 'pull', '拉取 Docker 镜像')
+        // Build-only services have no registry image. Compose V2 can skip them directly.
+        const pullFlags = env.type === 'v2' ? ' --ignore-buildable' : ''
+        const services = pullServices?.map(shQuote).join(' ') ?? ''
+        try {
+          await run(
+            `${env.command} -f ${stagedCompose} pull${pullFlags}${services ? ` -- ${services}` : ''}`,
+            'Docker 镜像拉取失败',
+            COMPOSE_OPERATION_TIMEOUT
+          )
+        } catch (error) {
+          if (pullServices !== undefined) throw error
+          log.warn(`Pull did not complete for ${projectPath}. Compose will use available images:`, error)
+        }
+      }
+
+      if (dockerCompose !== undefined) {
+        await run(`mv -fT -- ${stagedCompose} ${COMPOSE_FILE}`, '无法发布 Compose 配置')
+      }
+      configPublished = true
+      report?.(75, 'up', '启动容器')
+      const upArgs = env.type === 'v2' && pullServices !== undefined ? 'up -d --pull never' : 'up -d'
+      await run(`${env.command} -f ${COMPOSE_FILE} ${upArgs}`, '无法启动 Compose 服务', COMPOSE_OPERATION_TIMEOUT)
+    } finally {
+      try {
+        if (envSwapped && !configPublished) {
+          keepEnvBackup = true
+          await run(
+            `if [ -e ${backupEnv} ] || [ -L ${backupEnv} ]; then mv -fT -- ${backupEnv} .env; else rm -f -- .env; fi`,
+            '无法还原部署前的环境文件'
+          )
+          keepEnvBackup = false
+        }
+      } catch (error) {
+        log.error(`Could not restore .env in ${projectPath} (backup: ${backupEnv}):`, error)
+      }
+      const tempFiles = [
+        ...(dockerCompose === undefined ? [] : [stagedCompose]),
+        ...(envFile === undefined ? [] : [stagedEnv, ...(keepEnvBackup ? [] : [backupEnv])])
+      ]
+      if (tempFiles.length) {
+        try {
+          await run(`rm -f -- ${tempFiles.join(' ')}`, '无法清理临时部署文件')
+        } catch (error) {
+          log.warn(`Could not clean temporary Compose files in ${projectPath}:`, error)
+        }
+      }
     }
-
-    const containerIds = psResult.stdout.trim().split('\n').filter(id => id.trim())
-    return containerIds
   }
 
-  private updateAppStatus(appId: string, status: string, containerIds: string): void {
+  private async getContainerIds(serverId: string, projectPath: string, command: string): Promise<string[]> {
+    const output = await this.runProjectCommand(
+      serverId, composeCommand(projectPath, command, 'ps -aq'), '无法获取 Compose 容器'
+    )
+    return output.split(/\s+/).filter(id => /^[a-f0-9]{12,64}$/i.test(id))
+  }
+
+  private markAppError(appId: string): void {
     try {
-      appQueries.update(appId, {
-        status: status as 'running' | 'stopped' | 'deploying' | 'error',
-        containerIds
-      })
+      appQueries.update(appId, { status: 'error' })
     } catch (error) {
       log.error('Failed to update app status:', error)
     }
   }
 
-  async startApp(appId: string): Promise<{ success: boolean; message: string }> {
+  private async changeAppState(
+    appId: string,
+    action: 'start' | 'stop' | 'restart'
+  ): Promise<{ success: boolean; message: string }> {
     const app = appQueries.getById(appId)
-    if (!app) {
-      return { success: false, message: 'Application not found' }
-    }
+    if (!app) return { success: false, message: '应用不存在' }
+    if (!sshService.isConnected(app.serverId)) return { success: false, message: '服务器未连接' }
 
-    if (!sshService.isConnected(app.serverId)) {
-      return { success: false, message: 'Server not connected' }
-    }
-
-    this.assertProjectPath(app.projectPath)
-
-    try {
-      appQueries.update(appId, { status: 'deploying' })
-
-      const composeCmd = await this.getComposeCommand(app.serverId)
-      const result = await sshService.executeCommand(app.serverId, `cd ${shQuote(app.projectPath)} && ${composeCmd} start`)
-      if (!result.success) {
-        appQueries.update(appId, { status: 'error' })
-        return { success: false, message: `Failed to start: ${result.stderr}` }
+    return this.withProjectOperation(app.serverId, app.projectPath, async () => {
+      try {
+        this.assertProjectPath(app.projectPath)
+        const composeCmd = await this.getComposeCommand(app.serverId)
+        appQueries.update(appId, { status: 'deploying' })
+        await this.runProjectCommand(
+          app.serverId, composeCommand(app.projectPath, composeCmd, action), `Compose ${action} 执行失败`,
+          COMPOSE_OPERATION_TIMEOUT
+        )
+        const containerIds = await this.getContainerIds(app.serverId, app.projectPath, composeCmd)
+        appQueries.update(appId, {
+          status: action === 'stop' ? 'stopped' : 'running',
+          containerIds: JSON.stringify(containerIds)
+        })
+        return { success: true, message: `Compose ${action} 执行成功` }
+      } catch (error) {
+        this.markAppError(appId)
+        return { success: false, message: (error as Error).message }
       }
-
-      await new Promise(resolve => setTimeout(resolve, 2000))
-      const containerIds = await this.getContainerIds(app.serverId, app.projectPath, app.name)
-      appQueries.update(appId, { status: 'running', containerIds: JSON.stringify(containerIds) })
-
-      return { success: true, message: 'Application started successfully' }
-    } catch (error) {
-      const err = error as Error
-      log.error(`Start app error:`, err)
-      appQueries.update(appId, { status: 'error' })
-      return { success: false, message: err.message }
-    }
+    })
   }
 
-  async stopApp(appId: string): Promise<{ success: boolean; message: string }> {
-    const app = appQueries.getById(appId)
-    if (!app) {
-      return { success: false, message: 'Application not found' }
-    }
-
-    if (!sshService.isConnected(app.serverId)) {
-      return { success: false, message: 'Server not connected' }
-    }
-
-    this.assertProjectPath(app.projectPath)
-
-    try {
-      appQueries.update(appId, { status: 'deploying' })
-
-      const composeCmd = await this.getComposeCommand(app.serverId)
-      const result = await sshService.executeCommand(app.serverId, `cd ${shQuote(app.projectPath)} && ${composeCmd} stop`)
-      if (!result.success) {
-        appQueries.update(appId, { status: 'error' })
-        return { success: false, message: `Failed to stop: ${result.stderr}` }
-      }
-
-      appQueries.update(appId, { status: 'stopped' })
-      return { success: true, message: 'Application stopped successfully' }
-    } catch (error) {
-      const err = error as Error
-      log.error(`Stop app error:`, err)
-      appQueries.update(appId, { status: 'error' })
-      return { success: false, message: err.message }
-    }
+  startApp(appId: string) {
+    return this.changeAppState(appId, 'start')
   }
 
-  async restartApp(appId: string): Promise<{ success: boolean; message: string }> {
-    const stopResult = await this.stopApp(appId)
-    if (!stopResult.success) {
-      return stopResult
-    }
-
-    await new Promise(resolve => setTimeout(resolve, 1000))
-    return await this.startApp(appId)
+  stopApp(appId: string) {
+    return this.changeAppState(appId, 'stop')
   }
 
-  async deleteApp(appId: string): Promise<{ success: boolean; message: string }> {
-    const app = appQueries.getById(appId)
-    if (!app) {
-      return { success: false, message: 'Application not found' }
-    }
-
-    if (!sshService.isConnected(app.serverId)) {
-      appQueries.delete(appId)
-      return { success: true, message: 'Application deleted (server not connected)' }
-    }
-
-    // 高危操作：rm -rf 前强制校验路径，杜绝注入与误删
-    this.assertProjectPath(app.projectPath)
-    const quotedPath = shQuote(app.projectPath)
-
-    try {
-      const composeCmd = await this.getComposeCommand(app.serverId)
-      const downResult = await sshService.executeCommand(app.serverId, `cd ${quotedPath} && ${composeCmd} down -v --remove-orphans`)
-      if (!downResult.success) {
-        log.warn(`docker-compose down warning: ${downResult.stderr}`)
-      }
-
-      const rmResult = await sshService.executeCommand(app.serverId, `rm -rf ${quotedPath}`)
-      if (!rmResult.success) {
-        log.warn(`Failed to remove project directory: ${rmResult.stderr}`)
-      }
-
-      appQueries.delete(appId)
-      return { success: true, message: 'Application deleted successfully' }
-    } catch (error) {
-      const err = error as Error
-      log.error(`Delete app error:`, err)
-      appQueries.delete(appId)
-      return { success: true, message: 'Application deleted (with errors)' }
-    }
+  restartApp(appId: string) {
+    return this.changeAppState(appId, 'restart')
   }
 
-  async updateApp(appId: string, dockerCompose?: string): Promise<{ success: boolean; message: string }> {
+  deleteAppRecord(appId: string): void {
     const app = appQueries.getById(appId)
-    if (!app) {
-      return { success: false, message: 'Application not found' }
+    if (!app) return
+    if (this.activeProjects.has(this.projectKey(app.serverId, app.projectPath))) {
+      throw new Error('该部署路径正在执行其他应用操作')
     }
+    appQueries.delete(appId)
+  }
 
-    if (!sshService.isConnected(app.serverId)) {
-      return { success: false, message: 'Server not connected' }
-    }
+  async updateApp(
+    appId: string,
+    dockerCompose?: string,
+    rollback?: { version: number; envFile?: string }
+  ): Promise<{ success: boolean; message: string }> {
+    const app = appQueries.getById(appId)
+    if (!app) return { success: false, message: '应用不存在' }
+    if (!sshService.isConnected(app.serverId)) return { success: false, message: '服务器未连接' }
 
-    this.assertProjectPath(app.projectPath)
+    return this.withProjectOperation(app.serverId, app.projectPath, async () => {
+      try {
+        this.assertProjectPath(app.projectPath)
+        if (dockerCompose !== undefined && !dockerCompose.trim()) throw new Error('Compose 配置不能为空')
+        const composeEnv = await this.detectComposeEnvironment(app.serverId)
+        if (composeEnv.type === 'unknown') throw new Error('服务器未检测到可用的 Docker Compose')
 
-    try {
-      appQueries.update(appId, { status: 'deploying' })
-
-      const composeEnv = await this.detectComposeEnvironment(app.serverId)
-      if (dockerCompose) {
-        // 按 Compose 版本规范化内容后上传
-        const normalizedCompose = normalizeComposeContent(dockerCompose, composeEnv.type)
-        const uploadResult = await sshService.uploadContent(app.serverId, normalizedCompose, `${app.projectPath}/docker-compose.yml`)
-        if (!uploadResult.success) {
-          appQueries.update(appId, { status: 'error' })
-          return { success: false, message: `Failed to update config: ${uploadResult.message}` }
+        const previousEnv = dockerCompose === undefined ? undefined : await this.readProjectEnv(app.serverId, app.projectPath)
+        if (rollback) {
+          const currentCompose = await this.runProjectCommand(
+            app.serverId, `cat -- ${shQuote(`${app.projectPath}/${COMPOSE_FILE}`)}`, '无法保存回滚前的 Compose 配置'
+          )
+          if (!currentCompose.trim() ||
+            !this.recordProjectRevision(app, currentCompose, previousEnv ?? '', 'pre-rollback')) {
+            throw new Error('无法保存回滚前的部署版本')
+          }
         }
+
+        appQueries.update(appId, { status: 'deploying' })
+        await this.applyProjectConfiguration(
+          app.serverId, app.projectPath, composeEnv, dockerCompose, rollback?.envFile
+        )
+        const containerIds = await this.getContainerIds(app.serverId, app.projectPath, composeEnv.command)
+        appQueries.update(appId, { status: 'running', containerIds: JSON.stringify(containerIds) })
+
+        let message = rollback ? `成功回滚到版本 ${rollback.version}` : '应用更新成功'
+        if (dockerCompose !== undefined &&
+          !this.recordProjectRevision(app, dockerCompose, rollback?.envFile ?? previousEnv ?? '')) {
+          message += '，部署历史保存失败'
+        }
+        return { success: true, message }
+      } catch (error) {
+        log.error(`Could not update project ${app.projectPath}:`, error)
+        if (appQueries.getById(appId)?.status === 'deploying') this.markAppError(appId)
+        return { success: false, message: (error as Error).message }
       }
+    })
+  }
 
-      const pullResult = await sshService.executeCommand(app.serverId, `cd ${shQuote(app.projectPath)} && ${composeEnv.command} pull`)
-      if (!pullResult.success) {
-        log.warn(`Pull warning: ${pullResult.stderr}`)
-      }
+  async getLiveCompose(appId: string): Promise<string> {
+    const app = appQueries.getById(appId)
+    if (!app) throw new Error('应用不存在')
+    if (!sshService.isConnected(app.serverId)) throw new Error('服务器未连接')
+    this.assertProjectPath(app.projectPath)
+    return this.runProjectCommand(
+      app.serverId, `cat -- ${shQuote(`${app.projectPath}/${COMPOSE_FILE}`)}`, '无法读取当前 Compose 配置'
+    )
+  }
 
-      const upResult = await sshService.executeCommand(app.serverId, `cd ${shQuote(app.projectPath)} && ${composeEnv.command} up -d`)
-      if (!upResult.success) {
-        appQueries.update(appId, { status: 'error' })
-        return { success: false, message: `Failed to update: ${upResult.stderr}` }
-      }
+  private async readProjectEnv(serverId: string, projectPath: string): Promise<string> {
+    const envPath = shQuote(`${projectPath}/.env`)
+    return this.runProjectCommand(
+      serverId,
+      `if [ -e ${envPath} ] || [ -L ${envPath} ]; then cat -- ${envPath}; fi`,
+      '无法读取部署环境文件'
+    )
+  }
 
-      await new Promise(resolve => setTimeout(resolve, 3000))
-      const containerIds = await this.getContainerIds(app.serverId, app.projectPath, app.name)
-      appQueries.update(appId, { status: 'running', containerIds: JSON.stringify(containerIds) })
-
-      return { success: true, message: 'Application updated successfully' }
+  private recordProjectRevision(
+    app: { id: string; name: string; serverId: string },
+    dockerCompose: string,
+    envFile: string,
+    status = 'success'
+  ): boolean {
+    try {
+      deploymentHistoryQueries.insert({
+        appId: app.id,
+        appName: app.name,
+        serverId: app.serverId,
+        version: deploymentHistoryQueries.getLatestVersion(app.id) + 1,
+        dockerCompose,
+        envVariables: JSON.stringify(envFile),
+        deployedAt: new Date().toISOString(),
+        status
+      })
+      return true
     } catch (error) {
-      const err = error as Error
-      log.error(`Update app error:`, err)
-      appQueries.update(appId, { status: 'error' })
-      return { success: false, message: err.message }
+      log.error(`Could not save revision for app ${app.id}:`, error)
+      return false
     }
   }
 
   async getContainerInfo(serverId: string, projectPath: string): Promise<ContainerInfo[]> {
-    if (!sshService.isConnected(serverId)) {
-      return []
-    }
+    if (!sshService.isConnected(serverId)) return []
 
     this.assertProjectPath(projectPath)
-
     const composeCmd = await this.getComposeCommand(serverId)
-    const psResult = await sshService.executeCommand(
-      serverId,
-      `cd ${shQuote(projectPath)} && ${composeCmd} ps -a --format json 2>/dev/null || ${composeCmd} ps -a`
-    )
-
-    if (!psResult.success || !psResult.stdout.trim()) {
-      return []
-    }
-
-    try {
-      const lines = psResult.stdout.trim().split('\n')
-      const containers: ContainerInfo[] = []
-
-      for (const line of lines) {
-        try {
-          const parsed = JSON.parse(line)
-          containers.push({
-            id: parsed.ID || parsed.Id || '',
-            name: parsed.Name || parsed.Name || '',
-            image: parsed.Image || '',
-            status: parsed.Status || '',
-            ports: parsed.Ports ? parsed.Ports.split(',') : [],
-            created: parsed.CreatedAt || ''
-          })
-        } catch {
-          const parts = line.split(/\s+/)
-          if (parts.length >= 4) {
-            containers.push({
-              id: parts[0] || '',
-              name: parts[1] || '',
-              image: parts[2] || '',
-              status: parts[3] || '',
-              ports: [],
-              created: ''
-            })
-          }
-        }
-      }
-
-      return containers
-    } catch {
-      return []
-    }
+    const ids = await this.getContainerIds(serverId, projectPath, composeCmd)
+    if (!ids.length) return []
+    return this.listContainers(serverId, ids)
   }
 
   async getAppLogs(serverId: string, projectPath: string, lines: number = 100): Promise<string> {
@@ -736,7 +767,7 @@ class AppDeployService {
     const composeCmd = await this.getComposeCommand(serverId)
     const result = await sshService.executeCommand(
       serverId,
-      `cd ${shQuote(projectPath)} && ${composeCmd} logs --tail=${lines}`
+      composeCommand(projectPath, composeCmd, `logs --tail=${logTail(lines)}`)
     )
 
     if (result.success) {
@@ -753,7 +784,7 @@ class AppDeployService {
 
     const result = await sshService.executeCommand(
       serverId,
-      `docker stats --no-stream --format "{{.ID}},{{.Name}},{{.CPUPerc}},{{.MemUsage}},{{.MemPerc}},{{.NetIO}},{{.BlockIO}},{{.PIDs}}" ${containerId}`
+      `docker stats --no-stream --format "{{.ID}},{{.Name}},{{.CPUPerc}},{{.MemUsage}},{{.MemPerc}},{{.NetIO}},{{.BlockIO}},{{.PIDs}}" ${containerArg(containerId)}`
     )
 
     if (!result.success || !result.stdout.trim()) {
@@ -797,7 +828,7 @@ class AppDeployService {
     }
 
     // 单条 docker stats 批量采集全部容器（此前逐容器串行，N 容器 = N 次 SSH 往返）
-    const ids = containers.map(c => c.id).join(' ')
+    const ids = containers.map(c => containerArg(c.id)).join(' ')
     const result = await sshService.executeCommand(
       serverId,
       `docker stats --no-stream --format "{{.ID}},{{.Name}},{{.CPUPerc}},{{.MemUsage}},{{.MemPerc}},{{.NetIO}},{{.BlockIO}},{{.PIDs}}" ${ids}`
@@ -834,7 +865,7 @@ class AppDeployService {
       return { success: false, message: 'Server not connected' }
     }
 
-    const result = await sshService.executeCommand(serverId, `docker start ${containerId}`)
+    const result = await sshService.executeCommand(serverId, `docker start ${containerArg(containerId)}`, 0)
     if (!result.success) {
       return { success: false, message: `Failed to start container: ${result.stderr}` }
     }
@@ -846,7 +877,7 @@ class AppDeployService {
       return { success: false, message: 'Server not connected' }
     }
 
-    const result = await sshService.executeCommand(serverId, `docker stop ${containerId}`)
+    const result = await sshService.executeCommand(serverId, `docker stop ${containerArg(containerId)}`, 0)
     if (!result.success) {
       return { success: false, message: `Failed to stop container: ${result.stderr}` }
     }
@@ -858,7 +889,7 @@ class AppDeployService {
       return { success: false, message: 'Server not connected' }
     }
 
-    const result = await sshService.executeCommand(serverId, `docker restart ${containerId}`)
+    const result = await sshService.executeCommand(serverId, `docker restart ${containerArg(containerId)}`, 0)
     if (!result.success) {
       return { success: false, message: `Failed to restart container: ${result.stderr}` }
     }
@@ -872,10 +903,14 @@ class AppDeployService {
     if (!sshService.isConnected(serverId)) {
       return []
     }
+    return this.listContainers(serverId)
+  }
 
+  private async listContainers(serverId: string, ids: string[] = []): Promise<ContainerInfo[]> {
+    const filters = ids.map(id => ` --filter ${shQuote(`id=${id}`)}`).join('')
     const psResult = await sshService.executeCommand(
       serverId,
-      'docker ps -a --format "{{json .}}" --no-trunc'
+      `docker ps -a --format '{{json .}}' --no-trunc${filters}`
     )
 
     if (!psResult.success || !psResult.stdout.trim()) {
@@ -888,8 +923,9 @@ class AppDeployService {
     for (const line of lines) {
       try {
         const parsed = JSON.parse(line)
+        if (typeof parsed?.ID !== 'string' || !/^[a-f0-9]{12,64}$/i.test(parsed.ID)) continue
         containers.push({
-          id: parsed.ID || '',
+          id: parsed.ID,
           name: (parsed.Names || '').replace(/^\//, ''),
           image: parsed.Image || '',
           status: parsed.Status || '',
@@ -897,18 +933,7 @@ class AppDeployService {
           created: parsed.CreatedAt || ''
         })
       } catch {
-        // 兜底：非 JSON 输出时按空格切分（ID 名称 镜像 状态 ...）
-        const parts = line.split(/\s+/)
-        if (parts.length >= 4) {
-          containers.push({
-            id: parts[0] || '',
-            name: parts[1] || '',
-            image: parts[2] || '',
-            status: parts.slice(3).join(' ') || '',
-            ports: [],
-            created: ''
-          })
-        }
+        log.debug(`Unexpected docker ps output on server ${serverId}`)
       }
     }
 
@@ -923,7 +948,7 @@ class AppDeployService {
       return { success: false, message: 'Server not connected' }
     }
 
-    const result = await sshService.executeCommand(serverId, `docker rm -f ${containerId}`)
+    const result = await sshService.executeCommand(serverId, `docker rm -f ${containerArg(containerId)}`, 0)
     if (!result.success) {
       return { success: false, message: `Failed to remove container: ${result.stderr}` }
     }
@@ -937,7 +962,7 @@ class AppDeployService {
 
     const result = await sshService.executeCommand(
       serverId,
-      `docker logs --tail=${lines} ${containerId}`
+      `docker logs --tail=${logTail(lines)} ${containerArg(containerId)}`
     )
 
     if (result.success) {

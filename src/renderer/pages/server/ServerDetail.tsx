@@ -1,6 +1,6 @@
-﻿import React, { useEffect, useState, useCallback } from 'react'
+﻿import React, { useEffect } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { Card, Button, Space, Tag, Typography, message, Spin, Tabs, Descriptions, Popconfirm, Alert, Row, Col } from 'antd'
+import { Card, Button, Space, Tag, Typography, message, Spin, Tabs, Descriptions, Popconfirm, Alert } from 'antd'
 import { ArrowLeftOutlined, LinkOutlined, DisconnectOutlined, CheckCircleOutlined } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next'
 import SystemEnvironmentStatus from '../../components/SystemEnvironmentStatus'
@@ -13,50 +13,28 @@ const ServerDetail: React.FC = () => {
   const { t } = useTranslation()
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { connectServer, disconnectServer, refreshServers } = useServers()
-
-  const [server, setServer] = useState<Server | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [connecting, setConnecting] = useState(false)
-
-  const loadServer = useCallback(async () => {
-    if (!id) return
-    try {
-      const data = await window.electronAPI.server.getById(id)
-      if (data) {
-        setServer(data)
-      } else {
-        message.error(t('server.notFound'))
-        navigate('/servers')
-      }
-    } catch (error) {
-      const err = error as Error
-      message.error(err.message)
-    } finally {
-      setLoading(false)
-    }
-  }, [id, navigate, t])
+  const { connectServer, disconnectServer, getServerById, loading, error } = useServers()
+  const server = id ? getServerById(id) : undefined
 
   useEffect(() => {
-    loadServer()
-  }, [loadServer])
+    if (!loading && !server && !error) {
+      message.error(t('server.notFound'))
+      navigate('/servers', { replace: true })
+    }
+  }, [loading, server, error, navigate, t])
 
   const handleConnect = async () => {
     if (!server) return
-    setConnecting(true)
     try {
       const result = await connectServer(server)
       if (result.success) {
         message.success(t('server.connectSuccess'))
-        await loadServer()
       } else {
         message.error(`${t('server.connectFailed')}: ${result.message}`)
       }
     } catch (error) {
       const err = error as Error
       message.error(err.message || t('server.connectFailed'))
-    } finally {
-      setConnecting(false)
     }
   }
 
@@ -65,7 +43,6 @@ const ServerDetail: React.FC = () => {
     try {
       await disconnectServer(server.id)
       message.success(t('server.disconnected'))
-      await loadServer()
     } catch (error) {
       const err = error as Error
       message.error(err.message)
@@ -118,9 +95,7 @@ const ServerDetail: React.FC = () => {
     )
   }
 
-  if (!server) {
-    return null
-  }
+  if (!server) return error ? <Alert type="error" showIcon message={error} /> : null
 
   const items = [
     {
@@ -161,7 +136,7 @@ const ServerDetail: React.FC = () => {
           </Space>
         </div>
         <div className="page-header-right">
-          {server.status === 'online' ? (
+          {server.status === 'online' || server.status === 'connecting' ? (
             <Popconfirm
               title={t('server.confirmDisconnect')}
               onConfirm={handleDisconnect}
@@ -176,7 +151,6 @@ const ServerDetail: React.FC = () => {
             <Button
               type="primary"
               icon={<LinkOutlined />}
-              loading={connecting || server.status === 'connecting'}
               onClick={handleConnect}
             >
               {t('server.connect')}

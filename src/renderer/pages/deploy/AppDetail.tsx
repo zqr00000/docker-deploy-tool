@@ -195,7 +195,7 @@ const AppDetail: React.FC = () => {
     try {
       const result = await window.electronAPI.app.updateCompose(app.id, newDockerCompose)
       if (result.success) {
-        message.success(t('app.updateSuccess'))
+        message.success(result.message)
         setUpdateModalVisible(false)
         loadApp()
       } else {
@@ -208,9 +208,18 @@ const AppDetail: React.FC = () => {
     }
   }
 
-  const openUpdateModal = () => {
-    setNewDockerCompose(template?.dockerCompose || '')
-    setUpdateModalVisible(true)
+  const openUpdateModal = async () => {
+    if (!app) return
+    setActionLoading(true)
+    try {
+      const compose = await window.electronAPI.app.getCompose(app.id)
+      setNewDockerCompose(compose)
+      setUpdateModalVisible(true)
+    } catch (error) {
+      message.error((error as Error).message)
+    } finally {
+      setActionLoading(false)
+    }
   }
 
   const handleContainerStart = async (containerId: string) => {
@@ -438,7 +447,7 @@ const AppDetail: React.FC = () => {
         {server?.name || app?.serverId}
       </Descriptions.Item>
       <Descriptions.Item label={t('app.template')}>
-        {template?.name || app?.templateId === 'custom' ? t('app.custom') : app?.templateId}
+        {template?.name ?? (!app?.templateId || app.templateId === 'custom' ? t('app.custom') : app.templateId)}
       </Descriptions.Item>
       <Descriptions.Item label={t('app.projectPath')} span={2}>
         <Text copyable style={{ fontFamily: 'monospace' }}>{app?.projectPath}</Text>
@@ -630,7 +639,8 @@ const AppDetail: React.FC = () => {
           <Button
             icon={<FileTextOutlined />}
             onClick={openUpdateModal}
-            disabled={app.status !== 'running'}
+            loading={actionLoading}
+            disabled={app.status === 'deploying' || server?.status !== 'online'}
           >
             {t('app.update')}
           </Button>

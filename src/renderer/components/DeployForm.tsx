@@ -216,11 +216,11 @@ const DeployForm: React.FC<DeployFormProps> = ({
           return
         }
 
-        // 初始化每个服务的处理方式（默认在线拉取）与上传状态
+        // 已有镜像可直接使用，缺失镜像默认在线拉取。
         const modes: Record<string, 'pull' | 'upload'> = {}
         const uploads: Record<string, { status: 'idle' | 'uploading' | 'success' | 'error'; message?: string }> = {}
         result.services.forEach(item => {
-          modes[item.service] = 'pull'
+          modes[item.service] = item.exists ? 'upload' : 'pull'
           uploads[item.service] = { status: 'idle' }
         })
         setCheckItems(result.services)
@@ -283,7 +283,7 @@ const DeployForm: React.FC<DeployFormProps> = ({
     if (!pendingDeployValues) return
 
     const unfinishedUploads = checkItems.filter(item =>
-      imageModes[item.service] === 'upload' && uploadStates[item.service]?.status !== 'success'
+      imageModes[item.service] === 'upload' && !item.exists && uploadStates[item.service]?.status !== 'success'
     )
     if (unfinishedUploads.length > 0) {
       message.warning(t('app.imageCheck.uploadRequired'))
@@ -301,8 +301,9 @@ const DeployForm: React.FC<DeployFormProps> = ({
 
   // 「自行上传」：选择本地镜像包并上传到服务器（docker load）
   const handleUploadImage = async (service: string) => {
-    const serverId = pendingDeployValues?.serverId || form.getFieldValue('serverId')
-    if (!serverId) return
+    const deployment = pendingDeployValues
+    if (!deployment) return
+    const { serverId, dockerCompose } = deployment
 
     setUploadStates(prev => ({ ...prev, [service]: { status: 'uploading' } }))
     try {
@@ -314,6 +315,13 @@ const DeployForm: React.FC<DeployFormProps> = ({
 
       const result = await window.electronAPI.image.import(serverId, dialogResult.filePath)
       if (result.success) {
+        const check = await window.electronAPI.app.checkImages({ serverId, dockerCompose, envVariables })
+        if (!check.success || !check.services.some(item => item.service === service && item.exists)) {
+          const detail = check.message || t('app.imageCheck.importedImageMissing')
+          setUploadStates(prev => ({ ...prev, [service]: { status: 'error', message: detail } }))
+          message.error(detail)
+          return
+        }
         setUploadStates(prev => ({ ...prev, [service]: { status: 'success' } }))
         message.success(t('app.imageCheck.uploadSuccess'))
       } else {
@@ -333,7 +341,9 @@ const DeployForm: React.FC<DeployFormProps> = ({
     const compose = pendingDeployValues?.dockerCompose
     if (!serverId || !compose) return
 
-    const uploadServices = checkItems.filter(item => imageModes[item.service] === 'upload').map(item => item.service)
+    const uploadServices = checkItems.filter(item =>
+      imageModes[item.service] === 'upload' && !item.exists && uploadStates[item.service]?.status !== 'success'
+    ).map(item => item.service)
     if (uploadServices.length === 0) return
 
     // 全部标记为上传中
@@ -375,6 +385,7 @@ const DeployForm: React.FC<DeployFormProps> = ({
         dockerCompose: compose,
         envVariables
       })
+      if (!recheck.success) throw new Error(recheck.message)
       const existsMap = new Map(recheck.services.map(item => [item.service, item.exists]))
       setUploadStates(prev => {
         const next = { ...prev }
@@ -397,7 +408,7 @@ const DeployForm: React.FC<DeployFormProps> = ({
   // 一键统一所有服务的处理方式
   const setAllImageModes = (mode: 'pull' | 'upload') => {
     const next: Record<string, 'pull' | 'upload'> = {}
-    checkItems.forEach(item => { next[item.service] = mode })
+    checkItems.forEach(item => { next[item.service] = item.checked ? mode : 'pull' })
     setImageModes(next)
   }
 
@@ -406,7 +417,9 @@ const DeployForm: React.FC<DeployFormProps> = ({
   }
 
   // 是否存在选择「自行上传」的服务、是否正处于批量上传中
-  const hasUploadMode = checkItems.some(item => imageModes[item.service] === 'upload')
+  const hasUploadMode = checkItems.some(item =>
+    imageModes[item.service] === 'upload' && !item.exists && uploadStates[item.service]?.status !== 'success'
+  )
   const isBatchUploading = checkItems.some(item =>
     imageModes[item.service] === 'upload' && uploadStates[item.service]?.status === 'uploading'
   )
@@ -783,7 +796,7 @@ const DeployForm: React.FC<DeployFormProps> = ({
               title: t('common.actions'),
               width: 170,
               render: (_, record) => {
-                if (imageModes[record.service] !== 'upload') return null
+                if (imageModes[record.service] !== 'upload' || record.exists) return null
                 const state = uploadStates[record.service] || { status: 'idle' }
                 if (state.status === 'uploading') {
                   return <Spin size="small" />

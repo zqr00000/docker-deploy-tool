@@ -66,7 +66,10 @@ export interface ServerStatusInfo {
 
 class BatchOperationsService {
   async batchDeploy(options: BatchDeployOptions): Promise<BatchDeployResult> {
-    const { serverIds, appName, dockerCompose, projectPath, templateId, envVariables, parallelLimit = 3 } = options
+    const { appName, dockerCompose, projectPath, templateId, envVariables } = options
+    const serverIds = [...new Set(options.serverIds)]
+    const requestedLimit = options.parallelLimit ?? 3
+    const parallelLimit = Number.isSafeInteger(requestedLimit) ? Math.min(10, Math.max(1, requestedLimit)) : 3
 
     log.info(`Starting batch deployment of ${appName} to ${serverIds.length} servers`)
 

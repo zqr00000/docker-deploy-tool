@@ -56,6 +56,19 @@ const statusColorMap: Record<string, string> = {
   pending: 'processing'
 }
 
+function formatEnvironment(stored: string): string {
+  try {
+    const parsed = JSON.parse(stored)
+    if (typeof parsed === 'string') return parsed
+    if (Array.isArray(parsed)) return parsed.map((entry: { name: string; value: string }) =>
+      `${entry.name}=${entry.value}`
+    ).join('\n')
+  } catch {
+    // Keep the original value for history written in an older format.
+  }
+  return stored
+}
+
 const DeployHistory: React.FC = () => {
   const { t } = useTranslation()
   const [loading, setLoading] = useState(false)
@@ -124,7 +137,7 @@ const DeployHistory: React.FC = () => {
     try {
       const result = await window.electronAPI.deployHistory.rollback(historyId)
       if (result.success) {
-        message.success(t('deployHistory.rollbackSuccess').replace('{{version}}', ''))
+        message.success(result.message)
         fetchHistory()
       } else {
         message.error(result.message)
@@ -298,14 +311,7 @@ const DeployHistory: React.FC = () => {
             环境变量
           </Text>
           <pre className="log-viewer" style={{ maxHeight: 150, marginTop: 4, fontSize: 11 }}>
-            {(() => {
-              try {
-                const envs = JSON.parse(record.envVariables)
-                return envs.map((e: { name: string; value: string }) => `${e.name}=${e.value}`).join('\n')
-              } catch {
-                return record.envVariables
-              }
-            })()}
+            {formatEnvironment(record.envVariables)}
           </pre>
         </div>
       )}
@@ -483,14 +489,7 @@ const DeployHistory: React.FC = () => {
                   fontSize: 12,
                   marginTop: 8
                 }}>
-                  {(() => {
-                    try {
-                      const envs = JSON.parse(previewRecord.envVariables)
-                      return envs.map((e: { name: string; value: string }) => `${e.name}=${e.value}`).join('\n')
-                    } catch {
-                      return previewRecord.envVariables
-                    }
-                  })()}
+                  {formatEnvironment(previewRecord.envVariables)}
                 </pre>
               </>
             )}

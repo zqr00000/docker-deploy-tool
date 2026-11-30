@@ -4,34 +4,43 @@ import { join } from 'path'
 import { existsSync, mkdirSync } from 'fs'
 import log from 'electron-log'
 import { randomUUID } from 'crypto'
+import { z } from 'zod'
 
 let db: Database.Database | null = null
 
 // ==================== 凭据透明加解密（safeStorage / OS 级密钥） ====================
 // 服务器密码与私钥此前明文落库（WAL 文件同样明文），现统一在数据库读写层加解密：
 // 写入时加密（前缀 enc:），读取时解密，消费方（SSH 连接/渲染层）无需感知。
-// safeStorage 不可用（如部分 Linux 环境）时回退明文存储，保持行为兼容。
+// 服务器凭据保留原有写入行为，部署历史的环境变量要求系统提供安全存储。
 const SECRET_PREFIX = 'enc:'
 
-function encryptSecret(plain: string | null | undefined): string | null {
+function encryptSecret(plain: string | null | undefined, allowPlaintext = true): string | null {
   if (!plain) return null
   try {
-    if (safeStorage.isEncryptionAvailable()) {
+    const available = safeStorage.isEncryptionAvailable()
+    const canEncrypt = available && (
+      allowPlaintext || process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text'
+    )
+    if (canEncrypt) {
       return SECRET_PREFIX + safeStorage.encryptString(plain).toString('base64')
     }
-    log.warn('[db] safeStorage unavailable, storing secret in plain text')
   } catch (err) {
+    if (!allowPlaintext) throw new Error('无法加密部署环境变量')
     log.warn('[db] failed to encrypt secret, falling back to plain text:', err)
+    return plain
   }
+  if (!allowPlaintext) throw new Error('系统安全存储不可用，无法保存部署环境变量')
+  log.warn('[db] safeStorage unavailable, storing secret in plain text')
   return plain
 }
 
-function decryptSecret(stored: string | null | undefined): string | null {
+function decryptSecret(stored: string | null | undefined, strict = false): string | null {
   if (!stored) return null
   if (!stored.startsWith(SECRET_PREFIX)) return stored // 兼容历史明文数据
   try {
     return safeStorage.decryptString(Buffer.from(stored.slice(SECRET_PREFIX.length), 'base64'))
-  } catch (err) {
+  } catch {
+    if (strict) throw new Error('无法解密部署历史中的环境变量')
     log.warn('[db] failed to decrypt secret (key changed?), returning null')
     return null
   }
@@ -93,21 +102,44 @@ export function initDatabase(): Database.Database {
   const dbPath = join(dbDir, 'docker-deploy-tool.db')
   log.info(`Initializing database at: ${dbPath}`)
 
-  db = new Database(dbPath)
-  db.pragma('journal_mode = WAL')
-  // 启用外键约束（SQLite 默认关闭），否则所有 ON DELETE CASCADE 均不生效，产生孤儿数据
-  db.pragma('foreign_keys = ON')
+  const database = new Database(dbPath)
+  try {
+    database.pragma('journal_mode = WAL')
+    // 重建 apps 时保留引用其 ID 的历史、任务和监控记录。
+    database.pragma('foreign_keys = OFF')
+    database.transaction(() => {
+      createTables(database)
+      const { changes } = database.prepare("UPDATE apps SET status = 'error', updatedAt = ? WHERE status = 'deploying'")
+        .run(new Date().toISOString())
+      if (changes) log.info('Recovered %d interrupted app deployments', changes)
+    }).immediate()
+    database.pragma('foreign_keys = ON')
+  } catch (error) {
+    database.close()
+    throw error
+  }
 
-  createTables()
-
+  db = database
   log.info('Database initialized successfully')
-  return db
+  return database
 }
 
-function createTables(): void {
-  if (!db) return
+const APP_TABLE_COLUMNS_SQL = `
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  templateId TEXT,
+  serverId TEXT NOT NULL,
+  projectPath TEXT NOT NULL,
+  status TEXT DEFAULT 'stopped',
+  containerIds TEXT DEFAULT '[]',
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL,
+  FOREIGN KEY (templateId) REFERENCES templates(id) ON DELETE SET NULL,
+  FOREIGN KEY (serverId) REFERENCES servers(id) ON DELETE CASCADE
+`
 
-  db.exec(`
+function createTables(database: Database.Database): void {
+  database.exec(`
     CREATE TABLE IF NOT EXISTS servers (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -134,19 +166,7 @@ function createTables(): void {
       updatedAt TEXT NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS apps (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      templateId TEXT NOT NULL,
-      serverId TEXT NOT NULL,
-      projectPath TEXT NOT NULL,
-      status TEXT DEFAULT 'stopped',
-      containerIds TEXT DEFAULT '[]',
-      createdAt TEXT NOT NULL,
-      updatedAt TEXT NOT NULL,
-      FOREIGN KEY (templateId) REFERENCES templates(id) ON DELETE CASCADE,
-      FOREIGN KEY (serverId) REFERENCES servers(id) ON DELETE CASCADE
-    );
+    CREATE TABLE IF NOT EXISTS apps (${APP_TABLE_COLUMNS_SQL});
 
     CREATE TABLE IF NOT EXISTS audit_logs (
       id TEXT PRIMARY KEY,
@@ -199,6 +219,7 @@ function createTables(): void {
       threshold REAL,
       enabled INTEGER NOT NULL DEFAULT 1,
       notifyChannels TEXT NOT NULL DEFAULT '[]',
+      silenceMinutes INTEGER DEFAULT 5,
       cronExpr TEXT NOT NULL DEFAULT '* * * * *',
       serverIds TEXT NOT NULL DEFAULT '[]',
       createdAt TEXT NOT NULL,
@@ -330,12 +351,6 @@ function createTables(): void {
     CREATE INDEX IF NOT EXISTS idx_servers_status ON servers(status);
     CREATE INDEX IF NOT EXISTS idx_servers_name ON servers(name);
 
-    -- apps 表索引
-    CREATE INDEX IF NOT EXISTS idx_apps_serverId ON apps(serverId);
-    CREATE INDEX IF NOT EXISTS idx_apps_templateId ON apps(templateId);
-    CREATE INDEX IF NOT EXISTS idx_apps_status ON apps(status);
-    CREATE INDEX IF NOT EXISTS idx_apps_server_status ON apps(serverId, status);
-
     -- audit_logs 表索引
     CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
@@ -392,87 +407,75 @@ function createTables(): void {
     CREATE INDEX IF NOT EXISTS idx_shell_script_exec_logs_status ON shell_script_execution_logs(status);
   `)
 
-  migrateAppsTable()
-  migrateTemplatesTable()
-  migrateAlertRulesTable()
+  migrateAppsTable(database)
+  migrateTemplatesTable(database)
+  migrateAlertRulesTable(database)
 
-  // templates 表索引（需在迁移后创建，确保列存在）
-  db.exec(`
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS idx_apps_serverId ON apps(serverId);
+    CREATE INDEX IF NOT EXISTS idx_apps_templateId ON apps(templateId);
+    CREATE INDEX IF NOT EXISTS idx_apps_status ON apps(status);
+    CREATE INDEX IF NOT EXISTS idx_apps_server_status ON apps(serverId, status);
     CREATE INDEX IF NOT EXISTS idx_templates_category ON templates(category);
     CREATE INDEX IF NOT EXISTS idx_templates_isBuiltIn ON templates(isBuiltIn);
   `)
-
-  log.info('Database tables created/verified')
 }
 
-function migrateAppsTable(): void {
-  if (!db) return
+function migrateAppsTable(database: Database.Database): void {
+  const columns = database.pragma('table_info(apps)') as { name: string; notnull: number }[]
+  const columnNames = columns.map(column => column.name)
+  if (!columnNames.includes('projectPath')) {
+    database.exec("ALTER TABLE apps ADD COLUMN projectPath TEXT NOT NULL DEFAULT '/opt/docker-apps'")
+  }
+  if (!columnNames.includes('containerIds')) {
+    database.exec("ALTER TABLE apps ADD COLUMN containerIds TEXT DEFAULT '[]'")
+  }
+  if (!columnNames.includes('status')) {
+    database.exec("ALTER TABLE apps ADD COLUMN status TEXT DEFAULT 'stopped'")
+  }
 
-  try {
-    const columns = db.prepare('PRAGMA table_info(apps)').all() as { name: string }[]
-    const columnNames = columns.map(c => c.name)
+  const foreignKeys = database.pragma('foreign_key_list(apps)') as { from: string; on_delete: string }[]
+  const templateColumn = columns.find(column => column.name === 'templateId')
+  const templateForeignKey = foreignKeys.find(key => key.from === 'templateId')
+  if (templateColumn?.notnull === 0 && templateForeignKey?.on_delete === 'SET NULL') return
 
-    if (!columnNames.includes('projectPath')) {
-      db.exec('ALTER TABLE apps ADD COLUMN projectPath TEXT NOT NULL DEFAULT \'/opt/docker-apps\'')
-    }
-    if (!columnNames.includes('containerIds')) {
-      db.exec('ALTER TABLE apps ADD COLUMN containerIds TEXT DEFAULT \'[]\'')
-    }
-    if (!columnNames.includes('status')) {
-      db.exec('ALTER TABLE apps ADD COLUMN status TEXT DEFAULT \'stopped\'')
-    }
+  database.exec(`
+    CREATE TABLE apps_migrating (${APP_TABLE_COLUMNS_SQL});
+    INSERT INTO apps_migrating (id, name, templateId, serverId, projectPath, status, containerIds, createdAt, updatedAt)
+    SELECT apps.id, apps.name, templates.id, apps.serverId, apps.projectPath, apps.status,
+      apps.containerIds, apps.createdAt, apps.updatedAt
+    FROM apps LEFT JOIN templates ON templates.id = apps.templateId;
+    DROP TABLE apps;
+    ALTER TABLE apps_migrating RENAME TO apps;
+  `)
+  log.info('Apps table migrated to optional template references')
+}
 
-    log.info('Apps table migration completed')
-  } catch (error) {
-    log.error('Apps table migration error:', error)
+function migrateTemplatesTable(database: Database.Database): void {
+  const columns = database.pragma('table_info(templates)') as { name: string }[]
+  const columnNames = columns.map(column => column.name)
+  if (!columnNames.includes('category')) {
+    database.exec("ALTER TABLE templates ADD COLUMN category TEXT NOT NULL DEFAULT 'app'")
+  }
+  if (!columnNames.includes('isBuiltIn')) {
+    database.exec('ALTER TABLE templates ADD COLUMN isBuiltIn INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!columnNames.includes('envSchema')) {
+    database.exec("ALTER TABLE templates ADD COLUMN envSchema TEXT DEFAULT '[]'")
   }
 }
 
-function migrateTemplatesTable(): void {
-  if (!db) return
-
-  try {
-    const columns = db.prepare('PRAGMA table_info(templates)').all() as { name: string }[]
-    const columnNames = columns.map(c => c.name)
-
-    if (!columnNames.includes('category')) {
-      db.exec('ALTER TABLE templates ADD COLUMN category TEXT NOT NULL DEFAULT \'app\'')
-    }
-    if (!columnNames.includes('isBuiltIn')) {
-      db.exec('ALTER TABLE templates ADD COLUMN isBuiltIn INTEGER NOT NULL DEFAULT 0')
-    }
-    if (!columnNames.includes('envSchema')) {
-      db.exec('ALTER TABLE templates ADD COLUMN envSchema TEXT DEFAULT \'[]\'')
-    }
-
-    log.info('Templates table migration completed')
-  } catch (error) {
-    log.error('Templates table migration error:', error)
+function migrateAlertRulesTable(database: Database.Database): void {
+  const columns = database.pragma('table_info(alert_rules)') as { name: string }[]
+  const columnNames = columns.map(column => column.name)
+  if (!columnNames.includes('silenceMinutes')) {
+    database.exec('ALTER TABLE alert_rules ADD COLUMN silenceMinutes INTEGER DEFAULT 5')
   }
-}
-
-function migrateAlertRulesTable(): void {
-  if (!db) return
-
-  try {
-    const columns = db.prepare('PRAGMA table_info(alert_rules)').all() as { name: string }[]
-    const columnNames = columns.map(c => c.name)
-
-    // 规则级静默窗口（分钟）：同一目标在窗口内不重复触发，0 表示每轮都触发
-    if (!columnNames.includes('silenceMinutes')) {
-      db.exec('ALTER TABLE alert_rules ADD COLUMN silenceMinutes INTEGER DEFAULT 5')
-    }
-    // cron 检查时机 / 多选目标服务器
-    if (!columnNames.includes('cronExpr')) {
-      db.exec("ALTER TABLE alert_rules ADD COLUMN cronExpr TEXT NOT NULL DEFAULT '* * * * *'")
-    }
-    if (!columnNames.includes('serverIds')) {
-      db.exec("ALTER TABLE alert_rules ADD COLUMN serverIds TEXT NOT NULL DEFAULT '[]'")
-    }
-
-    log.info('Alert rules table migration completed')
-  } catch (error) {
-    log.error('Alert rules table migration error:', error)
+  if (!columnNames.includes('cronExpr')) {
+    database.exec("ALTER TABLE alert_rules ADD COLUMN cronExpr TEXT NOT NULL DEFAULT '* * * * *'")
+  }
+  if (!columnNames.includes('serverIds')) {
+    database.exec("ALTER TABLE alert_rules ADD COLUMN serverIds TEXT NOT NULL DEFAULT '[]'")
   }
 }
 
@@ -739,20 +742,27 @@ export function initDefaultTemplates(): void {
 
   const database = db
   const now = new Date().toISOString()
-  
+
   const insertStmt = database.prepare(`
-    INSERT OR REPLACE INTO templates (id, name, description, category, dockerCompose, isBuiltIn, envSchema, createdAt, updatedAt)
+    INSERT INTO templates (id, name, description, category, dockerCompose, isBuiltIn, envSchema, createdAt, updatedAt)
     VALUES (@id, @name, @description, @category, @dockerCompose, @isBuiltIn, @envSchema, @createdAt, @updatedAt)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name, description = excluded.description, category = excluded.category,
+      dockerCompose = excluded.dockerCompose, envSchema = excluded.envSchema, updatedAt = excluded.updatedAt
+    WHERE templates.isBuiltIn = 1 AND (
+      templates.name IS NOT excluded.name OR templates.description IS NOT excluded.description OR
+      templates.category IS NOT excluded.category OR templates.dockerCompose IS NOT excluded.dockerCompose OR
+      templates.envSchema IS NOT excluded.envSchema
+    )
   `)
 
   const insertMany = database.transaction(() => {
     for (const tpl of DEFAULT_TEMPLATES) {
-      const existing = database.prepare('SELECT createdAt FROM templates WHERE id = ?').get(tpl.id) as { createdAt?: string }
       insertStmt.run({
         ...tpl,
         envSchema: JSON.stringify(tpl.envSchema),
         isBuiltIn: 1,
-        createdAt: existing?.createdAt || now,
+        createdAt: now,
         updatedAt: now
       })
     }
@@ -806,7 +816,7 @@ export interface TemplateRow {
 export interface AppRow {
   id: string
   name: string
-  templateId: string
+  templateId: string | null
   serverId: string
   projectPath: string
   status: 'running' | 'stopped' | 'deploying' | 'error'
@@ -1075,15 +1085,21 @@ export interface DeploymentHistoryRow {
   status: string
 }
 
+function decryptDeploymentHistoryRow(row: DeploymentHistoryRow, strictEnv = false): DeploymentHistoryRow {
+  return { ...row, envVariables: decryptSecret(row.envVariables, strictEnv) }
+}
+
 export const deploymentHistoryQueries = {
   getByAppId: (appId: string): DeploymentHistoryRow[] => {
     const db = getDatabase()
-    return db.prepare('SELECT * FROM deployment_history WHERE appId = ? ORDER BY version DESC').all(appId) as DeploymentHistoryRow[]
+    const rows = db.prepare('SELECT * FROM deployment_history WHERE appId = ? ORDER BY version DESC').all(appId) as DeploymentHistoryRow[]
+    return rows.map(row => decryptDeploymentHistoryRow(row))
   },
 
-  getById: (id: string): DeploymentHistoryRow | undefined => {
+  getById: (id: string, strictEnv = false): DeploymentHistoryRow | undefined => {
     const db = getDatabase()
-    return db.prepare('SELECT * FROM deployment_history WHERE id = ?').get(id) as DeploymentHistoryRow | undefined
+    const row = db.prepare('SELECT * FROM deployment_history WHERE id = ?').get(id) as DeploymentHistoryRow | undefined
+    return row ? decryptDeploymentHistoryRow(row, strictEnv) : undefined
   },
 
   getLatestVersion: (appId: string): number => {
@@ -1098,7 +1114,7 @@ export const deploymentHistoryQueries = {
     db.prepare(`
       INSERT INTO deployment_history (id, appId, appName, serverId, version, dockerCompose, envVariables, deployedAt, status)
       VALUES (@id, @appId, @appName, @serverId, @version, @dockerCompose, @envVariables, @deployedAt, @status)
-    `).run({ ...record, id })
+    `).run({ ...record, id, envVariables: encryptSecret(record.envVariables, false) })
     return { ...record, id }
   },
 
@@ -1109,7 +1125,8 @@ export const deploymentHistoryQueries = {
 
   getAll: (): DeploymentHistoryRow[] => {
     const db = getDatabase()
-    return db.prepare('SELECT * FROM deployment_history ORDER BY deployedAt DESC').all() as DeploymentHistoryRow[]
+    const rows = db.prepare('SELECT * FROM deployment_history ORDER BY deployedAt DESC').all() as DeploymentHistoryRow[]
+    return rows.map(row => decryptDeploymentHistoryRow(row))
   }
 }
 
@@ -1129,183 +1146,159 @@ export interface ConfigImportResult {
   appsImported: number
 }
 
-function validateConfigData(data: unknown): data is ConfigExportData {
-  if (!data || typeof data !== 'object') return false
-  const config = data as Record<string, unknown>
-  if (typeof config.version !== 'string') return false
-  if (typeof config.exportTime !== 'string') return false
-  if (!Array.isArray(config.servers)) return false
-  if (!Array.isArray(config.templates)) return false
-  if (!Array.isArray(config.apps)) return false
-  return true
+const CONFIG_VERSION = '1.0.0'
+const requiredText = z.string().min(1)
+
+function jsonArrayField(schema: z.ZodType) {
+  return z.string().refine((value) => {
+    try {
+      return schema.safeParse(JSON.parse(value)).success
+    } catch {
+      return false
+    }
+  }, '应为有效的 JSON 数组')
+}
+
+const configImportSchema = z.object({
+  version: z.literal(CONFIG_VERSION),
+  exportTime: requiredText,
+  servers: z.array(z.object({
+    id: requiredText,
+    name: requiredText,
+    host: requiredText,
+    port: z.number().int().min(1).max(65535).nullish(),
+    username: requiredText,
+    authType: z.enum(['password', 'key']).nullish(),
+    password: z.string().nullish(),
+    privateKey: z.string().nullish(),
+    createdAt: z.string().nullish()
+  })),
+  templates: z.array(z.object({
+    id: requiredText,
+    name: requiredText,
+    description: z.string().nullish(),
+    category: z.string().nullish(),
+    dockerCompose: requiredText,
+    envSchema: jsonArrayField(z.array(z.object({
+      name: requiredText,
+      defaultValue: z.string().optional(),
+      description: z.string().optional(),
+      required: z.boolean().optional()
+    }))).nullish(),
+    createdAt: z.string().nullish()
+  })),
+  apps: z.array(z.object({
+    id: requiredText,
+    name: requiredText,
+    templateId: requiredText.nullish(),
+    serverId: requiredText,
+    projectPath: requiredText,
+    containerIds: jsonArrayField(z.array(z.string())).nullish(),
+    createdAt: z.string().nullish()
+  }))
+})
+
+function failedConfigImport(message: string): ConfigImportResult {
+  return { success: false, message, serversImported: 0, templatesImported: 0, appsImported: 0 }
 }
 
 export const configQueries = {
-  exportConfig: (): ConfigExportData => {
-    const servers = serverQueries.getAll()
-    const templates = templateQueries.getAll()
-    const apps = appQueries.getAll()
-    return {
-      version: '1.0.0',
-      exportTime: new Date().toISOString(),
-      servers,
-      templates,
-      apps
-    }
-  },
+  exportConfig: (): ConfigExportData => ({
+    version: CONFIG_VERSION,
+    exportTime: new Date().toISOString(),
+    servers: serverQueries.getAll(),
+    templates: templateQueries.getAll(),
+    apps: appQueries.getAll()
+  }),
 
   importConfig: (data: unknown): ConfigImportResult => {
-    if (!validateConfigData(data)) {
-      return {
-        success: false,
-        message: '配置文件格式无效，缺少必要字段',
-        serversImported: 0,
-        templatesImported: 0,
-        appsImported: 0
+    const parsed = configImportSchema.safeParse(data)
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0]
+      const field = issue.path.join('.')
+      return failedConfigImport(`配置文件格式无效${field ? `（${field}）` : ''}: ${issue.message}`)
+    }
+
+    const { servers, templates, apps } = parsed.data
+    for (const [field, rows] of Object.entries({ servers, templates, apps })) {
+      if (new Set(rows.map(row => row.id)).size !== rows.length) {
+        return failedConfigImport(`配置文件的 ${field} 包含重复 ID`)
       }
     }
 
-    const db = getDatabase()
-    let serversImported = 0
-    let templatesImported = 0
-    let appsImported = 0
-
-    const importTransaction = db.transaction(() => {
-      // 导入服务器配置
-      for (const server of data.servers) {
-        if (!server.id || !server.name || !server.host) continue
-        const existing = db.prepare('SELECT id FROM servers WHERE id = ?').get(server.id)
-        if (existing) {
-          // 显式字段映射：导出文件整行 spread 会携带未声明的命名参数，better-sqlite3 会抛 RangeError
-          db.prepare(`
-            UPDATE servers SET name = @name, host = @host, port = @port, username = @username,
-            authType = @authType, password = @password, privateKey = @privateKey, updatedAt = @updatedAt
-            WHERE id = @id
-          `).run({
-            id: server.id,
-            name: server.name,
-            host: server.host,
-            port: server.port ?? 22,
-            username: server.username,
-            authType: server.authType ?? 'password',
-            password: encryptSecret(server.password ?? null),
-            privateKey: encryptSecret(server.privateKey ?? null),
-            updatedAt: new Date().toISOString()
-          })
-        } else {
-          db.prepare(`
-            INSERT INTO servers (id, name, host, port, username, authType, password, privateKey, status, createdAt, updatedAt)
-            VALUES (@id, @name, @host, @port, @username, @authType, @password, @privateKey, @status, @createdAt, @updatedAt)
-          `).run({
-            id: server.id,
-            name: server.name,
-            host: server.host,
-            port: server.port ?? 22,
-            username: server.username,
-            authType: server.authType ?? 'password',
-            password: encryptSecret(server.password ?? null),
-            privateKey: encryptSecret(server.privateKey ?? null),
-            status: 'offline',
-            createdAt: server.createdAt ?? new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          })
-        }
-        serversImported++
-      }
-
-      // 导入模板配置（跳过内置模板）
-      for (const template of data.templates) {
-        if (!template.id || !template.name || !template.dockerCompose) continue
-        const existing = db.prepare('SELECT id, isBuiltIn FROM templates WHERE id = ?').get(template.id) as { isBuiltIn?: number } | undefined
-        if (existing?.isBuiltIn === 1) continue
-        if (existing) {
-          db.prepare(`
-            UPDATE templates SET name = @name, description = @description, category = @category,
-            dockerCompose = @dockerCompose, envSchema = @envSchema, updatedAt = @updatedAt
-            WHERE id = @id
-          `).run({
-            id: template.id,
-            name: template.name,
-            description: template.description ?? null,
-            category: template.category ?? 'app',
-            dockerCompose: template.dockerCompose,
-            envSchema: template.envSchema ?? '[]',
-            updatedAt: new Date().toISOString()
-          })
-        } else {
-          db.prepare(`
-            INSERT INTO templates (id, name, description, category, dockerCompose, isBuiltIn, envSchema, createdAt, updatedAt)
-            VALUES (@id, @name, @description, @category, @dockerCompose, @isBuiltIn, @envSchema, @createdAt, @updatedAt)
-          `).run({
-            id: template.id,
-            name: template.name,
-            description: template.description ?? null,
-            category: template.category ?? 'app',
-            dockerCompose: template.dockerCompose,
-            isBuiltIn: 0,
-            envSchema: template.envSchema ?? '[]',
-            createdAt: template.createdAt ?? new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          })
-        }
-        templatesImported++
-      }
-
-      // 导入应用配置
-      for (const app of data.apps) {
-        if (!app.id || !app.name || !app.templateId || !app.serverId) continue
-        const existing = db.prepare('SELECT id FROM apps WHERE id = ?').get(app.id)
-        if (existing) {
-          db.prepare(`
-            UPDATE apps SET name = @name, templateId = @templateId, serverId = @serverId,
-            projectPath = @projectPath, containerIds = @containerIds, updatedAt = @updatedAt
-            WHERE id = @id
-          `).run({
-            id: app.id,
-            name: app.name,
-            templateId: app.templateId,
-            serverId: app.serverId,
-            projectPath: app.projectPath ?? '',
-            containerIds: app.containerIds ?? '[]',
-            updatedAt: new Date().toISOString()
-          })
-        } else {
-          db.prepare(`
-            INSERT INTO apps (id, name, templateId, serverId, projectPath, status, containerIds, createdAt, updatedAt)
-            VALUES (@id, @name, @templateId, @serverId, @projectPath, @status, @containerIds, @createdAt, @updatedAt)
-          `).run({
-            id: app.id,
-            name: app.name,
-            templateId: app.templateId,
-            serverId: app.serverId,
-            projectPath: app.projectPath ?? '',
-            status: 'stopped',
-            containerIds: app.containerIds ?? '[]',
-            createdAt: app.createdAt ?? new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          })
-        }
-        appsImported++
-      }
-    })
-
     try {
-      importTransaction()
+      const database = getDatabase()
+      const now = new Date().toISOString()
+      const importServer = database.prepare(`
+        INSERT INTO servers (id, name, host, port, username, authType, password, privateKey, status, createdAt, updatedAt)
+        VALUES (@id, @name, @host, @port, @username, @authType, @password, @privateKey, 'offline', @createdAt, @updatedAt)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name, host = excluded.host, port = excluded.port, username = excluded.username,
+          authType = excluded.authType, password = excluded.password, privateKey = excluded.privateKey,
+          updatedAt = excluded.updatedAt
+      `)
+      const importTemplate = database.prepare(`
+        INSERT INTO templates (id, name, description, category, dockerCompose, isBuiltIn, envSchema, createdAt, updatedAt)
+        VALUES (@id, @name, @description, @category, @dockerCompose, 0, @envSchema, @createdAt, @updatedAt)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name, description = excluded.description, category = excluded.category,
+          dockerCompose = excluded.dockerCompose, envSchema = excluded.envSchema, updatedAt = excluded.updatedAt
+        WHERE templates.isBuiltIn = 0
+      `)
+      const importApp = database.prepare(`
+        INSERT INTO apps (id, name, templateId, serverId, projectPath, status, containerIds, createdAt, updatedAt)
+        VALUES (@id, @name, @templateId, @serverId, @projectPath, 'stopped', @containerIds, @createdAt, @updatedAt)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name, templateId = excluded.templateId, serverId = excluded.serverId,
+          projectPath = excluded.projectPath, containerIds = excluded.containerIds, updatedAt = excluded.updatedAt
+      `)
+      const importTransaction = database.transaction(() => {
+        for (const server of servers) {
+          importServer.run({
+            ...server,
+            port: server.port ?? 22,
+            authType: server.authType ?? 'password',
+            password: encryptSecret(server.password),
+            privateKey: encryptSecret(server.privateKey),
+            createdAt: server.createdAt ?? now,
+            updatedAt: now
+          })
+        }
+
+        let templatesImported = 0
+        for (const template of templates) {
+          templatesImported += importTemplate.run({
+            ...template,
+            description: template.description ?? null,
+            category: template.category ?? 'app',
+            envSchema: template.envSchema ?? '[]',
+            createdAt: template.createdAt ?? now,
+            updatedAt: now
+          }).changes
+        }
+
+        // 早期备份以 custom 标记无模板部署，已有同名模板时仍保留引用。
+        const customTemplateExists = database.prepare("SELECT 1 FROM templates WHERE id = 'custom'").get() !== undefined
+        for (const app of apps) {
+          importApp.run({
+            ...app,
+            templateId: app.templateId === 'custom' && !customTemplateExists ? null : (app.templateId ?? null),
+            containerIds: app.containerIds ?? '[]',
+            createdAt: app.createdAt ?? now,
+            updatedAt: now
+          })
+        }
+
+        return { serversImported: servers.length, templatesImported, appsImported: apps.length }
+      })
+      const counts = importTransaction.immediate()
       return {
         success: true,
-        message: `成功导入 ${serversImported} 个服务器、${templatesImported} 个模板、${appsImported} 个应用`,
-        serversImported,
-        templatesImported,
-        appsImported
+        message: `成功导入 ${counts.serversImported} 个服务器、${counts.templatesImported} 个模板、${counts.appsImported} 个应用`,
+        ...counts
       }
     } catch (error) {
-      return {
-        success: false,
-        message: `导入失败: ${(error as Error).message}`,
-        serversImported,
-        templatesImported,
-        appsImported
-      }
+      return failedConfigImport(`导入失败: ${(error as Error).message}`)
     }
   }
 }
